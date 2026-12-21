@@ -16770,6 +16770,7 @@ int main(int argc, char** argv) {
         // shares that prefix mounts through it instead of reading it again.
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs, req_imgs;
+        std::vector<int64_t> req_img_ends;
         bool live_ok = false;
         // #879: a window met non-finite logits: the next request drops every cached state first and reads from token 0
         bool nan_flush = false;
@@ -17035,6 +17036,7 @@ int main(int argc, char** argv) {
         // session file into this process's own folder under the data folder, instead of being dropped; a later request whose
         // prompt it serves best reads it back. A split uses the same private
         // directory rules and also requires a frontend identity.
+        using StateProvider = strata::core::ConversationStateProvider;
         strata::core::ConversationSpill spill;
         uint64_t spill_request = 0;
         std::optional<strata::core::SessionFileIdentity> spill_id;
@@ -17108,8 +17110,8 @@ int main(int argc, char** argv) {
         // On the serve thread: require a complete layout and a useful round trip
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why) -> bool {
-            if (!spill.enabled() || img.stage_images.size() != stages.size()) return false;
-            if (split_spill && use_df2 && !img.draft_history.width) return false;
+            if (!spill.enabled() || !StateProvider::can_spill(img, stages.size() + 1, split_spill && use_df2))
+                return false;
             const int64_t tokens = (int64_t) img.live.ids.size();
             const uint64_t bytes = (uint64_t) img.bytes();
             {
@@ -17223,6 +17225,9 @@ int main(int argc, char** argv) {
             const strata::core::QsaState* draft_last;     ///< ... with the last stage's image (a split: the drafter's GPU)
             bool with_reuse;                              ///< the retained K/V describes this source (the main session's)
             std::string what;                             ///< the log's words after the token count ("", " from slot 1")
+#if defined(STRATA_HAVE_DFLASH2)
+            strata::core::Dflash2Drafter* history = nullptr; // the owner of these tokens, not necessarily the main drafter
+#endif
         };
         // Save only on a switch/rewind, not on each continuing request. No graph
         // addresses change: all parked images live in ordinary host vectors.
@@ -17405,8 +17410,8 @@ int main(int argc, char** argv) {
             }
             estimate += stage_estimate;
 #if defined(STRATA_HAVE_DFLASH2)
-            if (use_df2 && n_st && spill.enabled() && src.with_reuse)
-                estimate += strata::core::DraftHistory::bound(df2.n_embd());
+            if (src.history && n_st && spill.enabled())
+                estimate += strata::core::DraftHistory::bound(src.history->n_embd());
 #endif
             // A park carrying its own retained K/V replaces memory the cache
             // already held, so capacity is make_room's call - it runs next either
@@ -17546,8 +17551,8 @@ int main(int argc, char** argv) {
                     image.stage_images.push_back(std::move(part));
                 }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && n_st && spill.enabled() && src.with_reuse) {
-                    if (!df2.export_history(image.live.ids, image.draft_history, err)) return false;
+                if (src.history && n_st && spill.enabled()) {
+                    if (!src.history->export_history(image.live.ids, image.draft_history, err)) return false;
                     std::fprintf(stderr, "strata tier: draft_save rows=%zu bytes=%zu\n",
                                  image.draft_history.positions.size(), image.draft_history.bytes());
                 }
@@ -17602,6 +17607,9 @@ int main(int argc, char** argv) {
 #endif
                            (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                            use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, true, ""};
+#if defined(STRATA_HAVE_DFLASH2)
+            if (use_df2) src.history = &df2;
+#endif
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
             return park_source(src, held);
         };
@@ -17675,6 +17683,7 @@ int main(int argc, char** argv) {
         auto checkpoint_at = [&](int64_t L, std::vector<ConvCheckpoint>* parts = nullptr, bool as_tail = false) -> bool {
             ckpt_why.clear();
             if (o.prompt_cache <= 0 || L < 1) return true;
+            if (!strata::core::snapshot_boundary(req_imgs, req_img_ends, L)) return true;
             for (ConvCheckpoint& c : checks)
                 if ((int64_t) c.ids.size() == L) {
                     c.used = ++check_clock;
@@ -20193,7 +20202,7 @@ int main(int argc, char** argv) {
             int64_t co_until_window = 0;    ///< bounded even when a follower is cancelled
             Clock::time_point co_until_time{};
             bool cvec = true;              ///< the control vector setting `ids` were read with
-            bool img = false;              ///< the conversation has pictures (never reused from the slot)
+            std::vector<ImgKey> imgs;     ///< identities in token order, including after a slot handoff
             // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's
             // header): a client's next turn renders the history again WITHOUT this reply's thinking, so it matches
             // the slot's tokens only up to there - the slot's K/V up to it plus this state continue from it
@@ -20872,16 +20881,27 @@ int main(int argc, char** argv) {
         // Parking is an optimization like a checkpoint (#3350): a skip and a failed snapshot (a host or device
         // allocation that ran out) are logged and the slot is overwritten as before.  Nothing here ends the request
         // or the engine.
+        // A pipelined or backed-off slot can finish a longer turn without
+        // recording any draft history. It must not replace the shorter
+        // complete snapshot on which the next request can still rely.
+        auto lacks_slot_mtp = [&](int b) {
+            return use_mtp && (!batch_mtp || (!batch_df2 && slot_mtp[(size_t) b]->kv_only_slot()));
+        };
+        auto needs_main_draft = [&](int b) {
+            const BSlot& sl = bs[(size_t) b];
+            return (lacks_slot_mtp(b) || (use_mtp && batch_df2) ||
+                    (split_spill && use_df2 && (!batch_df2 || sl.df2_skipped))) && spill.enabled();
+        };
         auto park_slot = [&](int b) {
             BSlot& sl = bs[(size_t) b];
-            if (!conversations.enabled() || sl.active || !sl.cached || sl.img || sl.ids.empty()) return;
+            if (!conversations.enabled() || sl.active || !sl.cached || sl.ids.empty()) return;
             auto prefix_of = [&](const std::vector<int32_t>& whole) {
                 return whole.size() >= sl.ids.size() && std::equal(sl.ids.begin(), sl.ids.end(), whole.begin());
             };
             const bool in_main = live_ok && cvec_cached == sl.cvec && prefix_of(live) &&
-                                 imgs_below(live_imgs, (int64_t) sl.ids.size()).empty();
-            if (in_main || conversations.holds(sl.ids, {}, sl.cvec)) return;
-            if (conversations.supersedes_richer(sl.ids, {}, sl.checks, sl.cvec)) {
+                                 imgs_below(live_imgs, (int64_t) sl.ids.size()) == sl.imgs;
+            if (in_main || conversations.holds(sl.ids, sl.imgs, sl.cvec)) return;
+            if (conversations.supersedes_richer(sl.ids, sl.imgs, sl.checks, sl.cvec)) {
                 // its park would drop (as superseded) the main session's copy of this conversation, and with it the checkpoints the slot
                 // does not hold - an agent's system-prompt root that the next requests borrow (#4420, as 0.2.6 did: the slot is overwritten)
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (a parked copy of its "
@@ -20898,7 +20918,8 @@ int main(int argc, char** argv) {
                                  "lives in the decode window, not in its sessions; #5401)\n", b);
             return;
 #endif
-            if (use_mtp && (!batch_mtp || (!batch_df2 && slot_mtp[(size_t) b]->kv_only_slot()))) {   // no full draft K/V of its own
+            if (needs_main_draft(b) && use_df2) return;
+            if (lacks_slot_mtp(b)) {   // no full draft K/V of its own
                 std::fprintf(stderr, "strata serve: conversation cache: slot %d not parked before its overwrite (its %zu tokens "
                                      "have no full per-slot draft K/V)\n", b, sl.ids.size());
                 return;
@@ -20915,15 +20936,17 @@ int main(int argc, char** argv) {
                 return;
             }
             const size_t n_st = stages.size();
-            static const std::vector<ImgKey> no_imgs;
 #ifdef STRATA_WITH_LOOP
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},
+            ParkSource src{sl.ids, sl.imgs, sl.checks, sl.cvec, 0, *bslot_ss[0][(size_t) b], {},
 #else
-            ParkSource src{sl.ids, no_imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
+            ParkSource src{sl.ids, sl.imgs, sl.checks, sl.cvec, *bslot_ss[0][(size_t) b], {},
 #endif
                            (n_st > 0 && !mtp_first) || !batch_mtp || batch_df2 ? nullptr : &slot_mtp[(size_t) b]->kv_state(),
                            batch_mtp && !batch_df2 && !mtp_first && n_st > 0 ? &slot_mtp[(size_t) b]->kv_state() : nullptr, false,
                            " from slot " + std::to_string(b)};
+#if defined(STRATA_HAVE_DFLASH2)
+            if (batch_df2 && !sl.df2_skipped) src.history = slot_df2[(size_t) b].get();
+#endif
             for (size_t k = 1; k < bslot_ss.size(); ++k) src.stage_sessions.push_back(bslot_ss[k][(size_t) b].get());
             try {
                 if (park_source(src, 0)) return;
@@ -21970,7 +21993,7 @@ int main(int argc, char** argv) {
                         sl.active = false;
                         sl.draft_ready = false;
                         sl.n_drafts = 0;
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         if (sl.cached) sl.cached_tick = ++slot_cache_clock;
                         if (bucket_graph && batch_on()) {
                             prepare_finished_pad(b);
@@ -22574,7 +22597,7 @@ int main(int argc, char** argv) {
             ConvCheckpoint c = ckpt_pool.take();   // (STRATA_CKPT_POOL: a dropped checkpoint's vectors, their pages in)
             pool_topup();
             c.ids = sl.ids;
-            c.imgs.clear();
+            c.imgs = sl.imgs;
             c.pinned = false;
             c.plan = {};
             c.stage_parts.resize(stages.size());
@@ -22711,7 +22734,7 @@ int main(int argc, char** argv) {
                     sl.draft_ready = false;
                     // a cache again (#857), as on the pipelined path without drafts: final once its commits have run
                     // (pmtp_settle, before anything reads the slot's sessions)
-                    sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                    sl.cached = o.prompt_cache > 0 && !sl.tainted;
                     if (sl.cached) sl.cached_tick = ++slot_cache_clock;
                     else sl.shared_kv_release_pending = true;
                     blk.ended = true;
@@ -22961,7 +22984,7 @@ int main(int argc, char** argv) {
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
                         // row writes this slot clears the flag (below, where the group starts), so a stale state is never reused
-                        sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
+                        sl.cached = o.prompt_cache > 0 && !sl.tainted;
                         if (sl.cached) sl.cached_tick = ++slot_cache_clock;
                         prepare_finished_pad(b);
                         if (!sl.cached) release_slot_shared_kv(b);
@@ -24368,6 +24391,7 @@ int main(int argc, char** argv) {
                 continue;
             }
             req_imgs.clear();
+            req_img_ends.clear();
             if (geni && !o.vision) { std::printf("ERR this engine was started without --vision\n"); continue; }
             // #6493: validate prompt + max_new before writing mrope_host (overflow-safe).
             if (n < 0 || max_new < 0 || o.max_context < 8 || n > o.max_context - 8 || max_new > o.max_context - 8 - n) {
@@ -24427,6 +24451,7 @@ int main(int argc, char** argv) {
                             else
                                 h = fnv1a(img_rows.data() + im.off, (size_t) im.n * (size_t) g.n_embd * sizeof(float), h);
                             req_imgs.push_back({i, h});
+                            req_img_ends.push_back(i + im.n);
                         }
                         for (int64_t j = 0; j < im.n && ve.empty(); ++j)
                             if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
@@ -24500,7 +24525,7 @@ int main(int argc, char** argv) {
             // exactly the start of this prompt - at most n - 1 of them, the last token is always the first window
             auto starts_with = [&](const std::vector<int32_t>& pre, const std::vector<ImgKey>& pre_imgs) -> bool {
                 const int64_t L = (int64_t) pre.size();
-                if (L < 1 || L > n - 1) return false;
+                if (L < 1 || L > n - 1 || !strata::core::snapshot_boundary(req_imgs, req_img_ends, L)) return false;
                 for (int64_t i = 0; i < L; ++i)
                     if ((int32_t) ids[(size_t) i] != pre[(size_t) i]) return false;
                 return imgs_below(req_imgs, L) == pre_imgs;
@@ -24712,16 +24737,20 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan resume_plan;
             int64_t resume_plan_at = -1, resume_plan_end = -1;   // where it goes on, and the segment end it needs
             const ConvCheckpoint* slot_ck = nullptr;   // the slot's checkpoint the prompt continues from (else its end)
-            if (o.prompt_cache > 0 && req_imgs.empty())
+            if (o.prompt_cache > 0)
                 for (int b = 0; b < (int) bs.size(); ++b) {
                     const BSlot& sl = bs[(size_t) b];
+                    // A slot without its own MTP layer cannot donate the draft
+                    // prefix to the main session. Resume the complete admission
+                    // checkpoint instead and prefill only the uncommitted tail.
+                    if (needs_main_draft(b)) continue;
                     const bool idle_source = !sl.active && sl.cached;
                     // (an active slot only where the drafter's rows come along or are not drafted from: the copy
                     // takes the main layers' cells, so the main drafter would keep another conversation's below it)
                     const bool active_source = sl.active && !sl.tainted && slot_ckpt_move_env() &&
                                                (!use_mtp || batch_mtp || admit_slot >= 0);
                     if (sl.cvec != want_cvec || !(idle_source || active_source)) continue;
-                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, {})) {
+                    if (idle_source && (int64_t) sl.ids.size() > std::max(resume, slot_tokens) && starts_with(sl.ids, sl.imgs)) {
                         slot_source = b;
                         slot_tokens = (int64_t) sl.ids.size();
                         slot_ck = nullptr;
@@ -25032,6 +25061,20 @@ int main(int argc, char** argv) {
             std::optional<double> restore_copy_ms;
             const auto tier_lookup_start = Clock::now();
             strata::core::ConversationCache::Match taken = parked;   // the match whose image is restored: RAM's, or the SSD tier's
+            std::optional<strata::core::SnapshotMatch> disk_match;
+            auto best_on_disk = [&] {
+                if (!disk_match) {
+#ifdef STRATA_WITH_LOOP
+                    disk_match = spill.best(ids, req_imgs, want_cvec, want_loop_key);
+#else
+                    disk_match = spill.best(ids, req_imgs, want_cvec);
+#endif
+                    // A pre-existing index may name an older checkpoint inside an image.
+                    if (!strata::core::snapshot_boundary(req_imgs, req_img_ends, disk_match->tokens))
+                        disk_match.emplace();
+                }
+                return *disk_match;
+            };
             // 2c: a conversation the background writer still holds is still in RAM: when it serves this prompt best it is taken
             // back as it is (waiting for the one write in flight, if it is that one) and its SSD copy dropped - no read.
             if (spill_writer) {
@@ -25058,7 +25101,11 @@ int main(int argc, char** argv) {
 #endif
                         if (mi.first > m.first) { m = mi; at = i; }
                     }
-                    if (at != SIZE_MAX && m.first > floor_tokens) {
+                    // A split image kept on disk can still have a deeper independent
+                    // checkpoint than the writer's newer branch. Compare after the
+                    // writer is idle; keep the in-memory copy on equal boundaries.
+                    if (at != SIZE_MAX && m.first > floor_tokens &&
+                        (stages.empty() || best_on_disk().tokens <= m.first)) {
                         if (done[at].serial != 0 && !spill.persistent()) spill.drop_serial(done[at].serial);
                         std::fprintf(stderr, "strata serve: conversation cache: took %zu tokens back from the SSD writer, still in "
                                              "RAM, in %.1f ms (this prompt starts with %lld of them)\n",
@@ -25071,12 +25118,15 @@ int main(int argc, char** argv) {
                 }   // (the other written ones are freed here: they are on the SSD tier)
             }
             spill_reclaim();   // what the writer finished meanwhile is on the SSD tier: its RAM goes back before this request parks
+            // File limits and validation must agree on which stage owns the MTP state.
+            const auto with_snapshot_stage = [&](size_t i, auto visit) {
+                if (!i) return visit(ss, use_mtp && (stages.empty() || mtp_first));
+                const auto& stage = stages[i - 1];
+                const strata::core::OnDevice on(stage->dev);
+                return visit(stage->ss, use_mtp && !mtp_first && i == stages.size());
+            };
             if (!from_ssd && spill.enabled() && spill.size() > 0) {
-#ifdef STRATA_WITH_LOOP
-                const auto sp = spill.best(ids, req_imgs, want_cvec, want_loop_key);
-#else
-                const auto sp = spill.best(ids, req_imgs, want_cvec);
-#endif
+                const auto sp = best_on_disk();
                 const auto sp_entry = sp.tokens > 0 ? spill.find(sp.serial) : std::nullopt;
                 if (sp_entry && sp.tokens > std::max({resume, slot_tokens, parked.tokens}) && spill_id) {
                     const auto t0 = Clock::now();
@@ -25096,21 +25146,18 @@ int main(int argc, char** argv) {
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
                         };
-                        auto set_limits = [&](auto& lim, const auto& session, bool draft) {
-                            return strata::core::conversation_session_read_limits(lim, session, g,
-                                draft ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
-                                (uint64_t) std::max(o.prompt_cache, 1), why);
+                        const auto set_limits = [&](size_t i, auto& lim) {
+                            return with_snapshot_stage(i, [&](const auto& session, bool draft) {
+                                return strata::core::conversation_session_read_limits(lim, session, g,
+                                    draft ? &mtp.kv_state() : nullptr, (uint64_t) o.max_context,
+                                    (uint64_t) std::max(o.prompt_cache, 1), why);
+                            });
                         };
-                        bool ready = set_limits(limits, ss, use_mtp && (stages.empty() || mtp_first));
+                        uint64_t draft_width = 0;
 #if defined(STRATA_HAVE_DFLASH2)
-                        if (use_df2 && !stages.empty()) limits.draft_width = df2.n_embd();
+                        if (use_df2 && !stages.empty()) draft_width = df2.n_embd();
 #endif
-                        for (size_t i = 0; ready && i < stages.size(); ++i) {
-                            const strata::core::OnDevice on(stages[i]->dev);
-                            limits.stage_limits.emplace_back();
-                            ready = set_limits(limits.stage_limits.back(), stages[i]->ss,
-                                               use_mtp && !mtp_first && i + 1 == stages.size());
-                        }
+                        const bool ready = StateProvider::plan_read(limits, stages.size() + 1, draft_width, set_limits);
                         if (ready && spill.take_serial(sp.serial, *spill_id, limits, image, why, &disk_read)) {
                             // The sidecar is a hint, not authority to resume at a particular position.
 #ifdef STRATA_WITH_LOOP
@@ -25155,23 +25202,13 @@ int main(int argc, char** argv) {
             if (incoming || borrow) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
-            if (incoming && incoming->stage_images.size() != stages.size()) {
-                std::fprintf(stderr, "strata serve: conversation cache: discard snapshot (stage count)\n");
-                incoming.reset();
-            }
-            if (incoming) for (size_t i = 0; i < stages.size(); ++i) {
-                const strata::core::OnDevice on(stages[i]->dev);
-                if (!strata::core::conversation_snapshot_validate(incoming->stage_images[i], stages[i]->ss, g,
-                        use_mtp && !mtp_first && i + 1 == stages.size() ? &mtp.kv_state() : nullptr, err)) {   // the draft: the last stage's
-                    std::fprintf(stderr, "strata serve: conversation cache: discard invalid stage snapshot (%s)\n",
-                                 err.c_str());
-                    incoming.reset();
-                    err.clear();
-                    break;
-                }
-            }
-            if (incoming && !strata::core::conversation_snapshot_validate(*incoming, ss, g,
-                    use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr, err)) {
+            const auto validate_stage = [&](size_t i, const auto& part) {
+                return with_snapshot_stage(i, [&](const auto& session, bool draft) {
+                    return strata::core::conversation_snapshot_validate(part, session, g,
+                        draft ? &mtp.kv_state() : nullptr, err);
+                });
+            };
+            if (incoming && !StateProvider::validate_stages(*incoming, stages.size() + 1, validate_stage, err)) {
                 std::fprintf(stderr, "strata serve: conversation cache: discard invalid snapshot (%s)\n", err.c_str());
                 incoming.reset();
                 err.clear();
@@ -25308,7 +25345,8 @@ int main(int argc, char** argv) {
                 !incoming && !borrow && req_imgs.empty() && want_cvec == cvec_cached) {
                 for (const BSlot& bsl : bs) {
                     if ((bsl.active || bsl.cached) && !bsl.tainted && bsl.cvec == cvec_cached &&
-                        bsl.ids.size() >= live.size() && std::equal(live.begin(), live.end(), bsl.ids.begin())) {
+                        bsl.ids.size() >= live.size() && std::equal(live.begin(), live.end(), bsl.ids.begin()) &&
+                        imgs_below(bsl.imgs, (int64_t) live.size()) == live_imgs) {
                         slot_holds_live = true;
                         break;
                     }
@@ -25507,7 +25545,7 @@ int main(int argc, char** argv) {
                     // its cells are then the ones the main session holds
                     const std::vector<int32_t> copied_back = slot_ck != nullptr ? slot_ck->ids : bs[(size_t) slot_source].ids;
                     auto prefix_of_copied = [&](const ConvCheckpoint& c) {
-                        return c.imgs.empty() && c.ids.size() <= copied_back.size() &&
+                        return c.ids.size() <= copied_back.size() && starts_with(c.ids, c.imgs) &&
                                std::equal(c.ids.begin(), c.ids.end(), copied_back.begin());
                     };
                     // the one continued from first, exactly as before this change (its copy is the one the request needs)
@@ -25549,7 +25587,7 @@ int main(int argc, char** argv) {
                     } else {
                         live = bs[(size_t) slot_source].ids;
                     }
-                    live_imgs.clear();
+                    live_imgs = imgs_below(req_imgs, slot_tokens);
                     resume = slot_tokens;
                     from_live = true;
                     std::fprintf(stderr, "strata batch: slot %d gave back %lld tokens of this conversation (%s) in "
@@ -31199,7 +31237,8 @@ int main(int argc, char** argv) {
                 live_ok = o.prompt_cache > 0 && req_ckpt;   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
             } else if (!nf_hit && pp_exact && pp_reached > 0 && o.prompt_cache > 0 && req_ckpt &&
-                       pp_reached <= (int64_t) cur.size()) {
+                       pp_reached <= (int64_t) cur.size() &&
+                       strata::core::snapshot_boundary(req_imgs, req_img_ends, pp_reached)) {
                 // #1620: stopped between two windows (or before the first token was read): the session is exactly at
                 // pp_reached, so it stays the live conversation - the next request continues from it or parks it.
                 // Without this a cancelled request that had restored a parked conversation dropped it.
@@ -31546,13 +31585,13 @@ int main(int argc, char** argv) {
                         sl.rounds = 0;
                     }
                     sl.cvec = cvec_cached;
-                    sl.img = !live_imgs.empty();   // pictures: not matched again by tokens alone, so not cached
+                    sl.imgs = live_imgs;
                     const ConvCheckpoint* best = nullptr;
                     size_t best_at = 0;   // its place in `checks` (STRATA_SLOT_CKPT_MOVE)
                     for (size_t i = 0; i < checks.size(); ++i) {
                         const ConvCheckpoint& c = checks[i];
-                        if (c.ids.size() < live.size() && (best == nullptr || c.ids.size() > best->ids.size()) &&
-                            std::equal(c.ids.begin(), c.ids.end(), live.begin())) {
+                        if ((best == nullptr || c.ids.size() > best->ids.size()) &&
+                            strata::core::conversation_prefix(c, live, live_imgs)) {
                             best = &c;
                             best_at = i;
                         }
@@ -31568,7 +31607,10 @@ int main(int argc, char** argv) {
                             }
                     // STRATA_SLOT_CKPT_MOVE: this request's own turn checkpoint (or the one it moved out of this slot)
                     // moves into the slot; a pinned prefix, a root and any other the chain shares are copied as before
-                    const bool move_best = slot_ckpt_move_env() && best != nullptr && !best_lent && !sl.img &&
+                    // Keep the main copy when the slot cannot park its own
+                    // draft. An equal-length prompt must rewind by at least one.
+                    const bool keep_draft_boundary = needs_main_draft(admit_slot);
+                    const bool move_best = !keep_draft_boundary && slot_ckpt_move_env() && best != nullptr && !best_lent && sl.imgs.empty() &&
                                            !best->pinned && ((turn_at > 0 && (int64_t) best->ids.size() == turn_at) ||
                                             (int64_t) best->ids.size() == moved_in);
                     const auto tc3 = Clock::now();
@@ -31581,7 +31623,7 @@ int main(int argc, char** argv) {
                             sl.checks.push_back(src_c);
                         }
                     };
-                    if (!sl.img) {
+                    {
                         // #6533: carry every checkpoint that prefixes this conversation (not only the longest) so a
                         // branching follow-up that diverges before the final turn can still resume from an earlier
                         // message-boundary or root checkpoint held by the slot.
@@ -31589,7 +31631,7 @@ int main(int argc, char** argv) {
                             if (best != nullptr && !best_lent && i == best_at) continue;
                             const ConvCheckpoint& c = checks[i];
                             if (best != nullptr && c.ids.size() == best->ids.size()) continue;
-                            if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+                            if (strata::core::conversation_prefix(c, live, live_imgs))
                                 push_ckpt_copy(c);
                         }
                         if (move_best) {

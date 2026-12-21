@@ -84495,8 +84495,20 @@
      "fn": "getenv"
     },
     {
+     "file": "engine/src/program/generate.cpp",
+     "line": 16726,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
      "file": "engine/sycl/src/program/generate.cpp",
      "line": 8823,
+     "backend": "sycl",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/sycl/src/program/generate.cpp",
+     "line": 8859,
      "backend": "sycl",
      "fn": "getenv"
     }

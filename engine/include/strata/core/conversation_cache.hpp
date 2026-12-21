@@ -4,6 +4,7 @@
 
 #include "strata/core/conversation_buffer.hpp"
 #include "strata/core/draft_history.hpp"
+#include "strata/core/snapshot_index.hpp"
 
 #include <algorithm>
 #include <array>
@@ -37,12 +38,6 @@ inline bool release_free_heap() {
     return false;
 #endif
 }
-
-struct ConversationImageKey {
-    int64_t start = 0;
-    uint64_t hash = 0;
-    bool operator==(const ConversationImageKey&) const = default;
-};
 
 struct ConversationCheckpoint {
     std::vector<int32_t> ids;
@@ -202,13 +197,13 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
 /// order given.  The retained checkpoints are a chain (each a prefix of the next), and a request that branches
 /// inside the conversation resumes from the point it shares, which is usually NOT the longest checkpoint: the
 /// deepest one diverges before it.  Keeping only the longest left the slot with nothing such a request could
-/// start from.  An image prompt is not matched again by tokens alone, so it carries none.
+/// start from. Carry picture checkpoints only when the same pictures occur at the same positions.
 inline std::vector<ConversationCheckpoint> conversation_checkpoints_prefixing(
-        const std::vector<ConversationCheckpoint>& checks, const std::vector<int32_t>& live, bool image) {
+        const std::vector<ConversationCheckpoint>& checks, const std::vector<int32_t>& live,
+        const std::vector<ConversationImageKey>& images) {
     std::vector<ConversationCheckpoint> out;
-    if (image) return out;
     for (const ConversationCheckpoint& c : checks)
-        if (c.ids.size() < live.size() && std::equal(c.ids.begin(), c.ids.end(), live.begin()))
+        if (conversation_prefix(c, live, images))
             out.push_back(c);
     return out;
 }
@@ -269,21 +264,6 @@ bool conversation_covers(const ConversationCheckpoint& c, const std::vector<Toke
     return j == images.size();
 }
 
-template<class Token>
-int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
-                            const std::vector<ConversationImageKey>& images) {
-    const size_t n = c.ids.size();
-    // The last prompt token always starts the next verify window.
-    if (n == 0 || n >= prompt.size() || !std::equal(c.ids.begin(), c.ids.end(), prompt.begin())) return 0;
-    size_t j = 0;
-    for (const auto& image : images) {
-        if (image.start >= (int64_t) n) continue;
-        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
-    }
-    if (j != c.imgs.size()) return 0;
-    return (int64_t) n;
-}
-
 inline constexpr int conversation_cache_swap_default_block_mib = 0;
 inline bool parse_conversation_cache_swap_block_mib(std::string_view text, int& mib) {
     if (text.empty()) return false;
@@ -302,12 +282,7 @@ inline constexpr size_t conversation_cache_swap_block_bytes(int mib) {
 
 class ConversationCache {
 public:
-    struct Match {
-        size_t index = 0;
-        int64_t tokens = 0;
-        bool live = false;
-        uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
-    };
+    using Match = SnapshotMatch;
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}

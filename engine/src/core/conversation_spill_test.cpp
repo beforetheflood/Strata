@@ -24,9 +24,169 @@ void check(bool ok, const char* what) {
 }
 constexpr uint64_t GiB = uint64_t(1) << 30;
 void touch(const fs::path& p) { std::ofstream(p) << "x"; }
+
+// A physical ring, not a second copy of the native split representation.
+// Reuse the same bounded file producer and checksum as direct session saves.
+struct RingProvider {
+    static constexpr uint64_t format_id = 42;
+    struct Image {
+        SnapshotPrefix prefix;
+        bool cvec = false;
+        uint8_t head = 0;
+        std::vector<uint8_t> cells;
+    };
+    using ReadLimits = SessionReadLimits;
+    using WriteOptions = SessionWriteOptions;
+    static SnapshotIndex index(const Image& s) {
+        SnapshotIndex i;
+        i.live = s.prefix;
+        return i;
+    }
+    static bool matches(const Image& s, const SnapshotIndex& i) { return index(s) == i; }
+    static SavedConversation metadata(const Image& s) {
+        SavedConversation m;
+        m.cvec = s.cvec;
+        m.live.ids = s.prefix.ids;
+        m.live.imgs = s.prefix.imgs;
+        m.live.gdn = {s.head};
+        return m;
+    }
+    static size_t resident_bytes(const Image& s) { return s.cells.size(); }
+    static uint64_t encoded_bytes(const Image& s) {
+        auto m = metadata(s);
+        m.kv.emplace_back();
+        return session_file_size(m) + s.cells.size();
+    }
+    static bool write(const std::string& file, const Image& s, const SessionFileIdentity& id,
+                      size_t& n, std::string& why, const WriteOptions& opts, SessionStatus* status) {
+        SessionKvSource layer;
+        layer.sizes[0] = s.cells.size();
+        layer.read = [&](size_t part, size_t offset, void* dst, size_t count) {
+            if (part || !count || count > s.cells.size() || offset > s.cells.size() - count) return false;
+            const size_t pos = (s.head + offset) % s.cells.size();
+            const size_t first = std::min(count, s.cells.size() - pos);
+            std::memcpy(dst, s.cells.data() + pos, first);
+            std::memcpy((uint8_t*)dst + first, s.cells.data(), count - first);
+            return true;
+        };
+        return session_file_write(file, metadata(s), {layer}, id, n, why, opts, status);
+    }
+    static bool read(const std::string& file, const SessionFileIdentity& id, Image& s, size_t& n,
+                     std::string& why, const ReadLimits& limits, SessionStatus* status) {
+        SavedConversation decoded;
+        if (!session_file_read(file, id, decoded, n, why, limits, status)) return false;
+        if (decoded.kv.size() != 1 || decoded.live.gdn.size() != 1) return false;
+        const auto& bytes = decoded.kv[0].k;
+        s.cvec = decoded.cvec;
+        s.prefix = {decoded.live.ids, decoded.live.imgs};
+        s.head = decoded.live.gdn[0];
+        if (s.head >= bytes.size()) return false;
+        s.cells.resize(bytes.size());
+        const size_t first = bytes.size() - s.head;
+        return bytes.read(s.cells.data() + s.head, 0, first) && bytes.read(s.cells.data(), first, s.head);
+    }
+};
+
+// The two layouts share admission, a real file round trip, multi-image
+// matching and the same device-acknowledgement contract.
+template<class Store, class Verify>
+void transfer(const fs::path& root, const typename Store::Image& input, SessionFileIdentity id,
+              typename Store::Limits limits, Verify verify) {
+    Store s;
+    std::string why;
+    uint64_t serial = 0;
+    check(s.open(root, 1u << 28, why, nullptr, &id), "layout: open");
+    check(s.put(input, id, why, &serial), "layout: store from slot 3");
+    const auto key = s.entry(0).live;
+    s.close();
+    size_t adopted = 0;
+    check(s.open(root, 1u << 28, why, nullptr, &id, &adopted) && adopted == 1, "layout: restart");
+    auto more = key.ids;
+    more.push_back(42);
+    auto swapped = key.imgs;
+    std::swap(swapped[0].hash, swapped[1].hash);
+    const auto m = s.best(more, key.imgs, input.cvec);
+    check(m.serial == serial && m.tokens == (int64_t) key.ids.size() &&
+          !s.best(more, swapped, input.cvec).tokens, "layout: ordered input fragments");
+    typename Store::ReadLease lease({1, 900, 2});
+    typename Store::Image decoded;
+    const bool ok = s.take_serial(m.serial, id, limits, decoded, why, &lease);
+    if (!ok) std::fprintf(stderr, "layout: %s\n", why.c_str());
+    check(ok && verify(decoded) && lease.commit({1, 900, 2}), "layout: slot 1 byte-exact restore");
+}
+void layouts(const fs::path& path) {
+    RingProvider::Image ring;
+    ring.prefix = {{11, 12, 13, 14, 15}, {{1, 18}, {3, 42}}};
+    ring.head = 23;
+    ring.cells.resize((16 << 20) + 17); // cross the file block and wrap
+    for (size_t i = 0; i < ring.cells.size(); ++i) ring.cells[i] = (uint8_t) (i * 41 + 13);
+    transfer<SnapshotStore<RingProvider>>(path, ring, {8, 99}, {}, [&](const auto& out) {
+        return out.head == ring.head && out.cells == ring.cells;
+    });
+
+    SavedConversation split;
+    split.geometry[1] = 3;
+    split.layer_hi = 1;
+    split.live.ids = ring.prefix.ids;
+    split.live.imgs = ring.prefix.imgs;
+    split.live.gdn = {8, 9, 10};
+    auto b = split;
+    b.layer_lo = 1; b.layer_hi = 3;
+    b.live.gdn = {20, 21, 22};
+    split.stage_images.push_back(std::move(b));
+    SessionReadLimits l;
+    l.stage_limits.resize(1);
+    l.geometry = l.stage_limits[0].geometry = split.geometry;
+    l.layer_range = std::make_pair(0, 1);
+    l.stage_limits[0].layer_range = std::make_pair(1, 3);
+    transfer<ConversationSpill>(path, split, {9, 81, 90, {"sm_86", "sm_86"}}, l, [&](const auto& out) {
+        return out.live.gdn == split.live.gdn && out.stage_images.size() == 1 &&
+               out.stage_images[0].live.gdn == split.stage_images[0].live.gdn;
+    });
+}
 }  // namespace
 
 int main() {
+    {
+        using Provider = ConversationStateProvider;
+        SessionReadLimits limits;
+        limits.admit = [](uint64_t n, std::string&) { return n <= 100; };
+        std::vector<size_t> seen;
+        std::string err;
+        auto configure = [&](size_t i, SessionReadLimits& l) {
+            seen.push_back(i);
+            l.max_tokens = 10 + i;
+            return true;
+        };
+        check(!Provider::plan_read(limits, 0, 64, configure) &&
+              !Provider::plan_read(limits, kMaxSessionStages + 1, 64, configure) && seen.empty(),
+              "invalid file stage counts do not inspect devices");
+        check(Provider::plan_read(limits, 3, 64, configure) &&
+              seen == std::vector<size_t>{0,1,2} && limits.max_tokens == 10 &&
+              limits.stage_limits.size() == 2 && limits.stage_limits[1].max_tokens == 12 &&
+              limits.draft_width == 64 && limits.admit && !limits.admit(101, err),
+              "per-device limits retain root admission");
+        check(Provider::plan_read(limits, 1, 64, configure) &&
+              limits.stage_limits.empty() && !limits.draft_width,
+              "single stage excludes split options");
+        SavedConversation image;
+        image.stage_images.resize(2);
+        check(Provider::can_spill(image, 3, false) && !Provider::can_spill(image, 3, true) &&
+              !Provider::can_spill(image, 2, false), "require complete stage and draft state");
+        seen.clear();
+        auto validate = [&](size_t i, const SavedConversation& s) {
+            seen.push_back(i);
+            return &s == (i ? &image.stage_images[i - 1] : &image);
+        };
+        check(!Provider::validate_stages(image, 2, validate, err) && seen.empty(),
+              "wrong topology rejected before touching any device");
+        check(Provider::validate_stages(image, 3, validate, err) && seen == std::vector<size_t>{1,2,0},
+              "validate all secondary stages then root");
+        seen.clear();
+        check(!Provider::validate_stages(image, 3, [&](size_t i, const SavedConversation& s) {
+            return validate(i, s) && i != 2;
+        }, err) && seen == std::vector<size_t>{1,2}, "invalid stage stops restore before root");
+    }
     // the budget: min(32 GiB, 25% of the free space), never into the floor
     check(spill_default_budget(400 * GiB, 4 * GiB) == 32 * GiB, "400 GiB free: 32 GiB");
     check(spill_default_budget(40 * GiB, 4 * GiB) == 10 * GiB, "40 GiB free: a quarter, 10 GiB");
@@ -54,6 +214,7 @@ int main() {
     // the folders: two live engines on one root keep each other's folder; a dead one's goes; nothing else is touched
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
+    layouts(root / "layout-test");
     {   // --conversation-spill-persist: a stable folder per model fingerprint; entries survive a restart, LRU at the cap, a grown conversation replaces its prefix
         auto img = [](std::vector<int32_t> ids, uint8_t fill) {
             SavedConversation s;
@@ -249,7 +410,7 @@ int main() {
             check(!clearing.commit({2, 8, 1}) && !fs::exists(live_f) && !s.size() && !s.bytes(),
                   "clear drains borrowed entry cleanly on release");
         }
-        {   // Reading a larger entry changes its LRU position, not the writer's last reservation.
+        {   // Reading a larger entry changes its LRU position, not restart retention.
             const auto path = proot / "unequal";
             ConversationSpill s;
             auto large = img({1}, 1);
@@ -302,7 +463,7 @@ int main() {
             check(m.tokens == 1 && s.take_serial(m.serial, A, {}, back, e) && back.live.gdn.size() == 16384 &&
                   back.live.gdn[0] == 8, "mixed: >cap/3 snapshot reads back byte for byte");
         }
-        {   // Bug #5: restart with a small unremovable orphan and lowered cap evicts LRU instead of failing open().
+        {   // Restart with a small unremovable orphan and lowered cap evicts LRU instead of failing open().
             const auto path = proot / "orphan-restart";
             ConversationSpill s;
             check(s.open(path, cap, e, nullptr, &A) && s.put(img({1}, 1), A, e) && s.put(img({2}, 2), A, e), "orphan: seed");
@@ -311,23 +472,12 @@ int main() {
             s.close();
             const fs::path orphan = dir / "conv-99.tmp";
             { std::ofstream f(orphan, std::ios::binary); f << std::string(1024, (char) 0x7a); }
-            const fs::path saved = path / "saved-orphan";
-            fs::rename(orphan, saved);
-            fs::create_directory(orphan);
-            fs::rename(saved, orphan / "x");
-            // Non-directory unremovable regular file cannot be simulated portably without chmod 0500,
-            // so test with chmod 0500 on non-root POSIX; clean up cleanly regardless.
-            fs::rename(orphan / "x", saved);
-            fs::remove(orphan);
-            fs::rename(saved, orphan);
             bool tested = false;
 #if !defined(_WIN32)
             if (::geteuid() != 0) {
                 fs::permissions(dir, fs::perms::owner_read | fs::perms::owner_exec, fs::perm_options::replace, ec);
-                // Directory is read-only so orphan cannot be unlinked AND entries cannot be evicted -> open fails safely.
                 check(!s.open(path, one + 2048, e, nullptr, &A, &adopted), "orphan: read-only over-cap refuses cleanly");
                 fs::permissions(dir, fs::perms::owner_all, fs::perm_options::replace, ec);
-                // Once writable, orphan is removed and lowered cap evicts LRU to open cleanly.
                 check(s.open(path, one + 2048, e, nullptr, &A, &adopted) && adopted == 1 && !fs::exists(orphan),
                       "orphan: lowered cap evicts LRU and removes orphan");
                 tested = true;
@@ -393,7 +543,6 @@ int main() {
                     const auto held = s.budget();
                     std::string other_error;
                     check(held.reserved > 0 && held.used + held.reserved <= held.cap, "pending write counts against hard cap");
-                    // Competing writer stays within the remaining cap without stealing the reservation.
                     check(s.put(img({91, 92}, 7), A, other_error) && s.budget().used + s.budget().reserved <= s.budget().cap,
                           "concurrent writer respects outstanding reservation and hard cap");
                     return ENOSPC;
@@ -407,7 +556,6 @@ int main() {
                       s.find(old.serial) && !s.budget().reserved, "free-space floor preserves pinned entry");
                 check(pin_old.commit({0, 1, 1}), "commit refreshes pinned entry LRU");
             }
-            // Restore the two unrelated entries so the supersede assertions below check the exact set.
             check(s.put(img({20, 21}, 9), A, e) && s.put(img({30, 31}, 4), A, e), "re-seed unrelated entries");
             check(s.find(old.serial).has_value() && s.size() == 3, "old entry still present");
             check(s.put(img({1, 2, 3, 4, 5, 6}, 6), A, e) && s.size() == 3 && !fs::exists(oldf) && !s.find(old.serial), "supersede: P+Q replaces P");
