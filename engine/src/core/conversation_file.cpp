@@ -47,7 +47,7 @@ constexpr char kMagic[8] = {'S', 'T', 'R', 'S', 'E', 'S', 'S', '\x01'};
 constexpr char kEnd[8] = {'S', 'T', 'R', 'S', 'E', 'N', 'D', '\x01'};
 constexpr uint32_t kVersion = 1;
 constexpr uint32_t kSplitVersion = 2;
-constexpr size_t kMaxStages = 64;
+constexpr size_t kMaxStages = kMaxSessionStages;
 constexpr size_t kArchBytes = 128;  // zero-padded backend:architecture, no native structs on disk
 constexpr size_t kFrameBytes = 3 * sizeof(uint64_t) + kArchBytes;
 constexpr size_t kHeader = 64, kTrailer = 16;

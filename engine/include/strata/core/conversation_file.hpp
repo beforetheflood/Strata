@@ -21,16 +21,6 @@
 
 namespace strata::core {
 
-// What the file is bound to: the model files it was computed with, and the engine settings that change what the
-// saved bytes mean.  A read with any other identity is refused before the payload is parsed.
-struct SessionFileIdentity {
-    uint64_t model = 0, config = 0;
-    // Split only: same settings apart from the layer cuts and resident KV.
-    // Used for retention, never for authorizing a restore.
-    uint64_t layout_family = 0;
-    std::vector<std::string> stage_arch{};
-};
-
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity
 // checks, not adversarial input.  Streaming and one-shot agree.
 class SessionHasher {
@@ -131,25 +121,6 @@ std::vector<SessionModelFile> session_model_inputs(const SessionInputs& inputs);
 std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, const std::string& draft_vocab = {},
                                                      const std::string& mtp_gguf = {});
 
-// Why a session file operation failed, for the caller's answer (the server maps it to an HTTP status):
-//   invalid   refused: not a session file, corrupt, another model or configuration, over this engine's limits, a
-//             link, nothing to save (400; nothing changed)
-//   storage   no room on the disk: the free-space preflight, or ENOSPC / EDQUOT / EFBIG (507)
-//   memory    the RAM preflight refused it, or an allocation failed (503)
-//   io        any other failure: permissions, read/write/flush/rename errors, a missing folder (500)
-enum class SessionError { none, invalid, storage, memory, io };
-const char* session_error_name(SessionError e);
-struct SessionStatus {
-    SessionError error = SessionError::none;
-    // write: the new file has replaced `path` (the rename happened).  Together with a failure: the file's bytes are
-    // complete and flushed, but the folder flush after the rename failed, so the new name may not survive a power loss
-    bool published = false;
-    // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
-    bool dir_flush_unsupported = false;
-    // Failed write: basename of our exclusive temporary if cleanup also failed.
-    std::string unremoved_temp;
-};
-
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
 // created (0) and after every block it hands to the OS (16 MiB, or less for the last one: a small file reports too);
 // a read reports after every block it reads (16 MiB, or what is left; the first one, which holds the header, too).
@@ -228,6 +199,8 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why);
+
+inline constexpr size_t kMaxSessionStages = 64;  // includes the root stage
 
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
