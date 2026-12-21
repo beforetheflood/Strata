@@ -165,6 +165,9 @@ restoring. If `auto` chooses another split or changes how much KV stays in
 VRAM, the previous layout is not used. With persistence it still counts toward
 the same disk cap and can be used again if the layout returns before eviction.
 Changing the tokenizer, template, weights or KV format can invalidate files.
+On the Qwen4 main engine, keep the Loop adapter, its JSON file (if present)
+and the external MTP weights with the model. Changing the Loop coda or the
+DFlash2 tap also changes which snapshots the engine can read.
 
 On a split restore the reader can fetch the next block while checking the
 current one, within the same read buffer. When two conversations cannot fit
