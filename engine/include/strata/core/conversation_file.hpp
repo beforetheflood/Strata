@@ -1,7 +1,8 @@
 // On-disk persistence of a conversation's state (SavedConversation): one file holding the running state, the
 // checkpoints the caller passes (the engine passes only the deepest one), every QSA layer's authoritative K/V and
 // the draft layer's K/V.  Pure host code: no CUDA.  Format v1 and the fail-closed read order are in
-// docs/DETAILS.md (Session files).
+// docs/DETAILS.md (Session files). v2 uses the same envelope but frames one v1 payload per
+// layer carve. Every frame has its own hash; the outer hash binds frame order, sizes and hashes.
 //
 // Format v1 is little-endian, with fixed-width integers and IEEE-754 floats; a big-endian build is refused at
 // compile time.  The hashes detect accidental corruption; they do not authenticate a file: restore trusted files only.
@@ -24,6 +25,10 @@ namespace strata::core {
 // saved bytes mean.  A read with any other identity is refused before the payload is parsed.
 struct SessionFileIdentity {
     uint64_t model = 0, config = 0;
+    // Split only: same settings apart from the layer cuts and resident KV.
+    // Used for retention, never for authorizing a restore.
+    uint64_t layout_family = 0;
+    std::vector<std::string> stage_arch{};
 };
 
 // Non-cryptographic 64-bit hash with xxHash64-style rounds (NOT the standard XXH64 stream): corruption and identity
@@ -83,6 +88,13 @@ struct SessionConfig {
 };
 uint64_t session_config_fingerprint(const SessionConfig& config);
 
+bool valid_split_frontend(const char* digest);
+// Bind a split to every stage and to the actual frontend. Only the full
+// identity can authorize reads; layout_family is an eviction hint.
+bool session_split_identity(SessionFileIdentity& id, SessionConfig config,
+                            std::vector<std::string> architectures, const std::vector<int64_t>& layer_ends,
+                            const char* frontend, std::string& error);
+
 // One model input the engine loaded and the role it plays ("native shard 1", "expert blk.3.ffn_up", ...).  The role,
 // not the path, enters the fingerprint, so a moved model folder still matches.  Every (role, file) pair counts: one
 // file in two roles is two entries (its bytes are read once).  `optional`: a missing file is recorded as absent
@@ -134,6 +146,8 @@ struct SessionStatus {
     bool published = false;
     // write (POSIX): this filesystem cannot flush a folder (fsync EINVAL); the save succeeded without that flush
     bool dir_flush_unsupported = false;
+    // Failed write: basename of our exclusive temporary if cleanup also failed.
+    std::string unremoved_temp;
 };
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
@@ -169,6 +183,9 @@ struct SessionWriteOptions {
 // at `path` and removes only this call's own temporary file.  A failure of the folder flush AFTER the rename returns
 // false with `status->published`: the new file is at `path` (the old one is gone), its directory entry may not
 // survive a power loss.  A filesystem that cannot flush a folder (EINVAL) is not a failure; `status` says so.
+// Count bytes without allocating or reading any K/V buffers.
+uint64_t session_file_size(const SavedConversation& image);
+
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
                         SessionStatus* status = nullptr);
@@ -232,6 +249,10 @@ struct SessionReadLimits {
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
     SessionProgress progress;
+    // The first stage uses *this. Require the runtime to opt in to the precise remaining
+    // carves, never infer stage count or allocation budgets from a disk record.
+    std::vector<SessionReadLimits> stage_limits;
+    uint64_t draft_width = 0;  // opt in to a bounded DFlash2 log trailer on split files only
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

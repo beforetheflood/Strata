@@ -4514,6 +4514,11 @@ def child_env(cfg: dict, *, offline: bool = False) -> dict:
         auto = hip_auto_devices(cfg, env)
         if auto:
             env["HIP_VISIBLE_DEVICES"] = ",".join(str(i) for i in auto)
+    from serve import spill_identity
+    if len(gpu_list(cfg)) > 1 or "--layer-split" in user_args.merge(cfg.get("args"), user_args.capture(cfg)):
+        spill_identity.configure(cfg, env, ROOT / "serve/chat_template.jinja")
+    else:
+        env.pop(spill_identity.KEY, None)
     return env
 
 
@@ -10196,6 +10201,7 @@ def _main(argv=None, *, lifecycle_event=None, interrupt_exit_code: int = 0) -> i
         vision = None
         # The engine's own environment. It carries the offline policy too: an engine that fetched a
         # missing shard or a plugin would break the promise the flag makes.
+        cfg["tokenizer"] = str(tpath)
         env = child_env(cfg, offline=a.offline)
         configure_batch_telemetry_env(env, cfg, a.batch_telemetry)
         sampling_defaults = sampling_defaults_from_config(cfg)
