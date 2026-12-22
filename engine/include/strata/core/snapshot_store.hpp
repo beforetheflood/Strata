@@ -1139,23 +1139,32 @@ public:
         queue_.push_back(std::move(it));
         cv_.notify_all();
     }
+    /// Hand a direct spill to an idle worker without adding a queued image.
+    /// On refusal the caller still owns it. On success even shutdown drains it.
+    bool try_start(Item&& it) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || inflight_ || !queue_.empty() || !done_.empty()) return false;
+        inflight_.emplace(std::move(it));
+        cv_.notify_all();
+        return true;
+    }
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
+        cv_.wait(lk, [&] { return (queue_.empty() && !inflight_) || stop_; });
     }
     /// Waits until the queue is drained and no write is in flight, or `deadline` passes.
     /// Returns true only when idle before `deadline`.
     bool wait_idle_until(std::chrono::steady_clock::time_point deadline) {
         std::unique_lock<std::mutex> lk(mu_);
-        return cv_.wait_until(lk, deadline, [&] { return (queue_.empty() && !busy_) || stop_; }) &&
-               queue_.empty() && !busy_;
+        return cv_.wait_until(lk, deadline, [&] { return (queue_.empty() && !inflight_) || stop_; }) &&
+               queue_.empty() && !inflight_;
     }
-    bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !inflight_; }
     /// #9664: until a written image is ready to hand back (take_done) or nothing is left to write.  True: one is ready (already
     /// done ones count, so it returns at once); false: the writer is idle (or stopping) with none - waiting gives nothing back.
     bool wait_done() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !busy_) || stop_; });
+        cv_.wait(lk, [&] { return !done_.empty() || (queue_.empty() && !inflight_) || stop_; });
         return !done_.empty();
     }
     /// the written ones, to free or reuse on this thread
@@ -1188,19 +1197,19 @@ private:
     void run() {
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
-            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
-            if (stop_) return;
-            inflight_.emplace(std::move(queue_.front()));
-            queue_.pop_front();
-            busy_ = true;
-            cv_.notify_all();   // (a push waiting for room)
+            cv_.wait(lk, [&] { return stop_ || inflight_ || !queue_.empty(); });
+            if (!inflight_) {
+                if (stop_) return;
+                inflight_.emplace(std::move(queue_.front()));
+                queue_.pop_front();
+                cv_.notify_all();   // (a push waiting for room)
+            }
             lk.unlock();
             uint64_t serial = 0;
             try { serial = write_(*inflight_); } catch (...) { serial = 0; }
             lk.lock();
             done_.push_back(Done{std::move(*inflight_), serial});
             inflight_.reset();
-            busy_ = false;
             cv_.notify_all();
         }
     }
@@ -1211,7 +1220,7 @@ private:
     std::deque<Item> queue_;
     std::optional<Item> inflight_;
     std::vector<Done> done_;
-    bool busy_ = false, stop_ = false;
+    bool stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
 };
 
