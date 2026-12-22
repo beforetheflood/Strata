@@ -365,6 +365,44 @@ int main() {
         d.scales.pop_back();
         check(!session_file_write(p.string(), a, id, n, error), "incomplete scales rejected");
     }
+    // Cross both halves of the split reader repeatedly, ending on an exact
+    // block boundary and with a one-byte trailer fragment in the next block.
+    {
+        auto a = sample(true);
+        a.stage_images.push_back(sample(true));
+        a.geometry[1] = a.stage_images[0].geometry[1] = 48;
+        a.layer_hi = a.stage_images[0].layer_lo = 24;
+        SessionReadLimits l;
+        l.geometry = a.geometry;
+        l.layer_range = std::make_pair(0, 24);
+        auto& hi = l.stage_limits.emplace_back();
+        hi.geometry = a.geometry;
+        hi.layer_range = std::make_pair(24, 48);
+        const fs::path p = dir / "pipeline.bin";
+        auto& k = a.stage_images[0].kv[0].k;
+        const auto fixed = session_file_size(a) - k.size();
+        size_t rd = 0;
+        SavedConversation out;
+        for (size_t tail : {0u, 1u}) {
+            const size_t size = (24u << 20) + tail;
+            k = pattern(size - fixed, 37);
+            check(session_file_write(p.string(), a, id, written, error) && written == size, "pipeline fixture");
+            check(session_file_read(p.string(), id, out, rd, error, l) && rd == size && same(a, out) &&
+                  out.stage_images.size() == 1 && same(a.stage_images[0], out.stage_images[0]), "split read across blocks");
+        }
+        auto other = id;
+        other.stage_arch[0] = "cuda:sm_75";
+        check(rejects(p, other, "architecture", l), "early rejection joins the split reader");
+#ifndef _WIN32
+        l.admit = [&](uint64_t bytes, std::string&) {
+            check(bytes == session_read_peak_bytes(written), "split prefetch shares the admitted buffer");
+            fs::resize_file(p, (18u << 20) + 3);
+            return true;
+        };
+        check(!session_file_read(p.string(), id, out, rd, error, l) && !error.empty() &&
+              same(a, out) && same(a.stage_images[0], out.stage_images[0]), "short read never publishes a partial image");
+#endif
+    }
     // More than two stages, including the format bound. A malformed count
     // must never resize the destination from untrusted file metadata.
     for (int count : {3, 64, 65}) {
