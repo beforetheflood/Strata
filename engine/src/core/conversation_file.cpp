@@ -816,6 +816,7 @@ struct In {
     const SessionReadLimits& limits;
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
+    bool split_frame = false;
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
@@ -846,7 +847,10 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
-        b.resize((size_t) n);
+        // raw() fills each segment before hashing it. A short read discards
+        // the entire temporary image, including any untouched segments.
+        if (split_frame) b.resize_for_overwrite((size_t) n);
+        else b.resize((size_t) n);
         return b.visit(0, b.size(), [&](uint8_t* p, size_t c, size_t) { return raw(p, c); });
     }
 };
@@ -1292,6 +1296,7 @@ bool get_stages(In& in, SavedConversation& root, const SessionFileIdentity& id) 
             bound < kHeader + kTrailer || bytes > bound - kHeader - kTrailer)
             return in.fail("invalid stage size");
         In frame{in.f, SessionHasher(0), bytes, in.error, lim};
+        frame.split_frame = true;
         if (!get_payload(frame, i ? root.stage_images[i - 1] : root)) { in.kind = frame.kind; return false; }
         if (frame.left) return in.fail("unparsed stage bytes");
         in.left -= bytes;
