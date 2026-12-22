@@ -951,11 +951,20 @@ public:
         queue_.push_back(std::move(it));
         cv_.notify_all();
     }
+    /// Hand a direct spill to an idle worker without adding a queued image.
+    /// On refusal the caller still owns it. On success even shutdown drains it.
+    bool try_start(Item&& it) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_ || inflight_ || !queue_.empty() || !done_.empty()) return false;
+        inflight_.emplace(std::move(it));
+        cv_.notify_all();
+        return true;
+    }
     void wait_idle() {
         std::unique_lock<std::mutex> lk(mu_);
-        cv_.wait(lk, [&] { return (queue_.empty() && !busy_) || stop_; });
+        cv_.wait(lk, [&] { return (queue_.empty() && !inflight_) || stop_; });
     }
-    bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !busy_; }
+    bool idle() const { std::lock_guard<std::mutex> lk(mu_); return queue_.empty() && !inflight_; }
     /// the written ones, to free or reuse on this thread
     std::vector<Done> take_done() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -986,19 +995,19 @@ private:
     void run() {
         std::unique_lock<std::mutex> lk(mu_);
         for (;;) {
-            cv_.wait(lk, [&] { return stop_ || !queue_.empty(); });
-            if (stop_) return;
-            inflight_.emplace(std::move(queue_.front()));
-            queue_.pop_front();
-            busy_ = true;
-            cv_.notify_all();   // (a push waiting for room)
+            cv_.wait(lk, [&] { return stop_ || inflight_ || !queue_.empty(); });
+            if (!inflight_) {
+                if (stop_) return;
+                inflight_.emplace(std::move(queue_.front()));
+                queue_.pop_front();
+                cv_.notify_all();   // (a push waiting for room)
+            }
             lk.unlock();
             uint64_t serial = 0;
             try { serial = write_(*inflight_); } catch (...) { serial = 0; }
             lk.lock();
             done_.push_back(Done{std::move(*inflight_), serial});
             inflight_.reset();
-            busy_ = false;
             cv_.notify_all();
         }
     }
@@ -1009,7 +1018,7 @@ private:
     std::deque<Item> queue_;
     std::optional<Item> inflight_;
     std::vector<Done> done_;
-    bool busy_ = false, stop_ = false;
+    bool stop_ = false;
     std::thread th_;   // (last: it starts once the rest exists)
 };
 

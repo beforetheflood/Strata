@@ -166,6 +166,12 @@ VRAM, the previous layout is not used. With persistence it still counts toward
 the same disk cap and can be used again if the layout returns before eviction.
 Changing the tokenizer, template, weights or KV format can invalidate files.
 
+On a split restore the reader can fetch the next block while checking the
+current one, within the same read buffer. When two conversations cannot fit
+side by side in the RAM cache, an idle SSD writer can save the outgoing one
+while the GPUs restore the other. If the writer is busy, unavailable, or
+short of working memory, the write still finishes on the serving thread.
+
 Single-stage files keep their original format. DFlash2 on a supported split
 needs its ring log. Without the log the split stays RAM-only. This is automatic
 spill, not the manual session save/restore API, which still requires one stage.

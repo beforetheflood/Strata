@@ -841,6 +841,36 @@ int main() {
         std::string err;
         check(sp.open(root, uint64_t(64) << 20, err), "a tier for the writer");
         {
+            Gate hold;
+            BackgroundWriter<SavedConversation> w([&](const SavedConversation&) -> uint64_t {
+                hold.enter();
+                return 0;
+            });
+            check(w.try_start(img({20}, 2)), "a direct spill starts without waiting for the write");
+            auto other = img({21}, 3);
+            check(!w.try_start(std::move(other)) && other.live.ids == std::vector<int32_t>{21},
+                  "a busy writer leaves the image with the synchronous caller");
+            int held = 0;
+            w.for_each_held([&](const auto& s) { held += s.live.ids == std::vector<int32_t>{20}; });
+            check(held == 1 && !w.idle() && w.take_queued().empty(), "direct spill is held in flight, not queued");
+            hold.release();
+            w.wait_idle();
+            check(!w.try_start(std::move(other)), "a completed image must first be reclaimed");
+            auto done = w.take_done();
+            check(done.size() == 1 && !done[0].serial && done[0].item.live.ids == std::vector<int32_t>{20} &&
+                  w.take_done().empty(), "failed direct spill returns to its owner exactly once");
+        }
+        {
+            BackgroundWriter<SavedConversation> w([&](const SavedConversation& s) -> uint64_t {
+                uint64_t serial = 0;
+                return sp.put(s, id, err, &serial) ? serial : 0;
+            });
+            check(w.try_start(img({22}, 4)), "hand off a direct write immediately before shutdown");
+        }
+        check(sp.size() == 1 && sp.entry(0).live.ids == std::vector<int32_t>{22},
+              "shutdown finishes the handed-off write even if the worker had not run yet");
+        sp.clear();
+        {
             BackgroundWriter<SavedConversation> w([&](const SavedConversation& s) -> uint64_t {
                 uint64_t serial = 0;
                 std::string e;
