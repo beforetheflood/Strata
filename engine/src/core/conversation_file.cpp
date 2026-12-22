@@ -5,18 +5,22 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <new>
 #include <unordered_map>
 #include <optional>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 #include <system_error>
+#include <thread>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -603,7 +607,31 @@ private:
 
 class FileSource {
 public:
-    explicit FileSource(RawFile& f) : buf_(aligned_block()), f_(f) {}
+    // Two aligned halves of the existing block, not a second allocation on
+    // top of the peak that was admitted. The header is always synchronous.
+    explicit FileSource(RawFile& f, bool pipeline)
+        : buf_(aligned_block()), f_(f), block_(pipeline ? kBlock / 2 : kBlock), data_(buf_.get()) {}
+    ~FileSource() {
+        if (!ahead_) return;
+        {
+            std::lock_guard<std::mutex> lock(ahead_->mu);
+            ahead_->stop = true;
+        }
+        ahead_->cv.notify_one();
+        ahead_->worker.join();
+    }
+    void prefetch() {
+        if (block_ == kBlock || total_ >= expected || have_ != block_) return;
+        try {
+            auto& a = ahead_.emplace();
+            a.next = buf_.get() + block_;
+            a.worker = std::thread([this] { pump(); });
+        } catch (const std::system_error&) {
+            ahead_.reset();   // no worker: keep reading on the caller
+        } catch (const std::bad_alloc&) {
+            ahead_.reset();
+        }
+    }
     bool ok() const { return buf_ != nullptr; }
     std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
     SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
@@ -612,7 +640,7 @@ public:
         while (n) {
             if (at_ == have_ && !fill()) return false;
             const size_t c = std::min(n, have_ - at_);
-            std::memcpy(d, buf_.get() + at_, c);
+            std::memcpy(d, data_ + at_, c);
             at_ += c; d += c; n -= c;
         }
         return true;
@@ -620,14 +648,59 @@ public:
     std::optional<Ticker> progress;
     uint64_t expected = 0;
 private:
-    bool fill() {
-        at_ = have_ = 0;
-        while (have_ < kBlock) {
-            const long long r = f_.read_some(buf_.get() + have_, kBlock - have_);
-            if (r < 0) return false;
+    size_t fetch(uint8_t* dst) {
+        size_t n = 0;
+        while (n < block_) {
+            const long long r = f_.read_some(dst + n, block_ - n);
+            if (r < 0) return 0;
             if (r == 0) break;
-            have_ += (size_t) r;
-            if (f_.direct() && have_ % kAlign) break;   // short aligned read: end of file
+            n += (size_t) r;
+            if (f_.direct() && n % kAlign) break;
+        }
+        return n;
+    }
+    // After startup only the worker touches the file, until it hands over
+    // an error or EOF. Parsing, hashing and publishing stay on the reader.
+    struct Ahead {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::thread worker;
+        std::exception_ptr error;
+        uint8_t* next = nullptr;
+        size_t size = 0;
+        bool ready = false, stop = false;
+    };
+    void pump() {
+        auto& a = *ahead_;
+        std::unique_lock<std::mutex> lock(a.mu);
+        for (;;) {
+            a.cv.wait(lock, [&] { return a.stop || !a.ready; });
+            if (a.stop) return;
+            lock.unlock();
+            try { a.size = fetch(a.next); }
+            catch (...) { a.size = 0; a.error = std::current_exception(); }
+            lock.lock();
+            a.ready = true;
+            a.cv.notify_one();
+            if (a.size < block_) return;
+        }
+    }
+    bool fill() {
+        at_ = 0;
+        if (ahead_) {
+            if (total_ >= expected || have_ < block_) return false;
+            auto& a = *ahead_;
+            std::unique_lock<std::mutex> lock(a.mu);
+            a.cv.wait(lock, [&] { return a.ready; });
+            if (a.error) std::rethrow_exception(a.error);
+            std::swap(data_, a.next);
+            have_ = a.size;
+            if (have_ == block_ && expected - total_ > have_) {
+                a.ready = false;
+                a.cv.notify_one();
+            }
+        } else {
+            have_ = fetch(data_);
         }
         const uint64_t before = total_;
         total_ += have_;
@@ -636,6 +709,9 @@ private:
     }
     Aligned buf_;
     RawFile& f_;
+    const size_t block_;
+    uint8_t* data_;
+    std::optional<Ahead> ahead_;
     size_t at_ = 0, have_ = 0;
     uint64_t total_ = 0;
 };
@@ -1454,7 +1530,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw);
+    FileSource f(raw, !limits.stage_limits.empty() && size > kBlock && !limits.progress);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
@@ -1488,6 +1564,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
             return false;
         }
     }
+    f.prefetch();
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
     if (!(version == kSplitVersion ? get_stages(in, parsed, id) : get_payload(in, parsed))) {
