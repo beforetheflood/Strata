@@ -17563,7 +17563,7 @@ int main(int argc, char** argv) {
                     if (spill_ready(image, reason)) {
                         // A disk restore can leave too little L1 for the outgoing split.
                         // Both images are already resident. Allow just the write buffer
-                        // and the prefix index above the floor; never queue a direct spill.
+                        // and the index copies above the floor; never queue a direct spill.
                         if (disk_restore && spill_writer) {
                             spill_reclaim();
                             strata::core::SessionSaveLive scratch{0, image.live.ids.size(), image.live.imgs.size()};
@@ -17571,6 +17571,10 @@ int main(int argc, char** argv) {
                                 scratch.tokens += c.ids.size();
                                 scratch.images += c.imgs.size();
                             }
+                            // The in-memory index coexists with its serialized
+                            // sidecar, or with the entry returned by find().
+                            scratch.tokens *= 2;
+                            scratch.images *= 2;
                             const auto need = strata::core::session_save_peak_bytes(nullptr, scratch);
                             if (strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, floor) &&
                                 spill_writer->try_start(std::move(image))) {

@@ -693,6 +693,9 @@ private:
         // Give split sidecars their own magic even if a config hash collides.
         std::string b = id.layout_family ? (e.loop_key ? "SPS2" : "SPS1")
                                          : (e.loop_key ? "SPM2" : "SPM1");
+        // The reservation already includes the exact sidecar size. Avoid holding
+        // two growing buffers as well as the live index for a long conversation.
+        b.reserve(e.index_bytes);
         put_pod(b, id.model); put_pod(b, id.config);
         put_pod(b, (uint8_t) e.cvec);
         if (e.loop_key != 0) put_pod(b, e.loop_key);
