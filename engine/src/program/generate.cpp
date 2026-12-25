@@ -18728,7 +18728,7 @@ int main(int argc, char** argv) {
                         ends.push_back(i ? stages[i - 1]->ss.layer_hi : ss.layer_hi);
                     }
                     if (!strata::core::session_split_identity(split_identity, c, std::move(arches), ends,
-                            std::getenv("STRATA_SPILL_FRONTEND_SHA256"), e)) return false;
+                            ::strata::program::RuntimeConfig::value("STRATA_SPILL_FRONTEND_SHA256"), e)) return false;
                     config_fp = split_identity.config;
                 } else config_fp = strata::core::session_config_fingerprint(c);
             }
@@ -18770,7 +18770,8 @@ int main(int argc, char** argv) {
             const uint64_t floor = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;
             if (root.empty()) {
                 why = "no data folder (--pack is not under <data>/packs; --conversation-spill-dir sets one)";
-            } else if (split_spill && !strata::core::valid_split_frontend(std::getenv("STRATA_SPILL_FRONTEND_SHA256"))) {
+            } else if (split_spill && !strata::core::valid_split_frontend(
+                           ::strata::program::RuntimeConfig::value("STRATA_SPILL_FRONTEND_SHA256"))) {
                 why = "missing tokenizer/template fingerprint for split spill";
             } else {
                 std::error_code ec;
@@ -29296,7 +29297,7 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i <= stages.size(); ++i) {
                         const strata::core::OnDevice on(i ? stages[i - 1]->dev : -1);
                         const auto& src = i ? incoming->stage_images[i - 1] : *incoming;
-                        const auto& dst = i ? stages[i - 1]->ss : active_ss(0);
+                        const auto& dst = active_ss(i);
                         const bool draft = use_mtp && (mtp_first ? i == 0 : i == stages.size());
                         uint64_t hash = 0;
                         if (!strata::core::conversation_stage_verify(src, dst, g,
@@ -29320,7 +29321,7 @@ int main(int argc, char** argv) {
                     }
                     std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
                                  (unsigned long long) draft_hash, (long long) draft_kv.cells,
-                                 active_mtp().kv_state().kv_mode, "ram",
+                                 active_mtp().kv_state().kv_mode, disk_serial ? "ssd" : from_ssd ? "writer" : "ram",
                                  (long long) (active_mtp().kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
                 }
 #if defined(STRATA_HAVE_DFLASH2)
@@ -29491,7 +29492,7 @@ int main(int argc, char** argv) {
                         const strata::core::OnDevice on(i ? stages[i - 1]->dev : -1);
                         uint64_t hash = 0;
                         if (!strata::core::conversation_checkpoint_verify(i ? c->stage_parts[i - 1] : *c,
-                                i ? stages[i - 1]->ss : ss, g, hash, err)) {
+                                active_ss(i), g, hash, err)) {
                             std::printf("ERR verifying checkpoint stage %zu: %s\n", i, err.c_str());
                             return 1;
                         }
