@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <new>
 #include <utility>
 #include <vector>
@@ -387,8 +388,18 @@ int main() {
             const size_t size = (24u << 20) + tail;
             k = pattern(size - fixed, 37);
             check(session_file_write(p.string(), a, id, written, error) && written == size, "pipeline fixture");
+            const auto reader = std::this_thread::get_id();
+            uint64_t last = 0;
+            bool progress_ok = true;
+            l.progress = [&](uint64_t done, uint64_t total) {
+                progress_ok &= std::this_thread::get_id() == reader && total == size &&
+                               done > last && done - last <= (8u << 20);
+                last = done;
+            };
             check(session_file_read(p.string(), id, out, rd, error, l) && rd == size && same(a, out) &&
                   out.stage_images.size() == 1 && same(a.stage_images[0], out.stage_images[0]), "split read across blocks");
+            l.progress = {};
+            check(progress_ok && last == size, "split prefetch remains active with watchdog progress on the reader");
         }
         auto other = id;
         other.stage_arch[0] = "cuda:sm_75";

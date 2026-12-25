@@ -123,7 +123,7 @@ std::vector<SessionModelFile> session_mtp_pack_files(const std::string& mtp, con
 
 // Progress of a file transfer: (bytes done, bytes in the file).  A write reports once when its temporary file is
 // created (0) and after every block it hands to the OS (16 MiB, or less for the last one: a small file reports too);
-// a read reports after every block it reads (16 MiB, or what is left; the first one, which holds the header, too).
+// a read reports each block on the caller (16 MiB, 8 MiB for pipelined split reads, or what is left), including the header block.
 // Each report follows a completed transfer of at most 16 MiB: no step between two reports moves more.
 using SessionProgress = std::function<void(uint64_t done, uint64_t total)>;
 // A step that does not stream - one call that blocks until it is done, over far more than 16 MiB or on the OS's

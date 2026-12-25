@@ -1536,7 +1536,8 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
                 (max_size == UINT64_MAX ? std::string() : " of " + std::to_string(max_size));
         return false;
     }
-    FileSource f(raw, !limits.stage_limits.empty() && size > kBlock && !limits.progress);
+    // The worker only fills the other half. The reader reports progress after each handoff.
+    FileSource f(raw, !limits.stage_limits.empty() && size > kBlock);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
