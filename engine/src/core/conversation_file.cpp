@@ -426,6 +426,7 @@ public:
     bool read_at(uint64_t offset, uint8_t* p, size_t n) {
         while (n) {
             const ssize_t r = ::pread(fd_, p, n, (off_t) offset);
+            if (r < 0 && errno == EINVAL && direct_ && leave_direct()) continue;
             if (r < 0 && errno == EINTR) continue;
             if (r <= 0) { kind_ = r < 0 ? errno_kind(errno) : SessionError::io; error_ = r < 0 ? std::strerror(errno) : "file ends early"; return false; }
             p += r; n -= (size_t) r; offset += (uint64_t) r;
@@ -612,13 +613,81 @@ private:
     uint64_t total_ = 0;
 };
 
+} // namespace
+
+struct SessionReadStream::Data {
+    struct Range { uint64_t at; size_t bytes; };
+    std::unordered_map<const ConversationBuffer*, Range> ranges;
+    std::unique_ptr<RawFile> file;
+    Aligned buffer;
+    size_t block = 0, cached = SIZE_MAX;
+    uint64_t size = 0, left = 0;
+    std::vector<uint64_t> hashes;
+    SessionProgress progress;
+    const char* fault = nullptr;
+    bool corrupt = false;
+
+    bool charge(uint64_t count, size_t unit) {
+        if (unit && count > left / unit) return false;
+        left -= count * unit;
+        return true;
+    }
+};
+
+SessionReadStream::SessionReadStream() = default;
+SessionReadStream::~SessionReadStream() = default;
+void SessionReadStream::close() { data_.reset(); }
+bool SessionReadStream::failed() const { return data_ && data_->fault; }
+bool SessionReadStream::invalid() const { return data_ && data_->corrupt; }
+const char* SessionReadStream::error() const { return failed() ? data_->fault : ""; }
+
+size_t SessionReadStream::size(const ConversationBuffer& part) const {
+    if (!data_) return part.size();
+    const auto it = data_->ranges.find(&part);
+    return it == data_->ranges.end() ? SIZE_MAX : it->second.bytes;
+}
+
+const uint8_t* SessionReadStream::window(const ConversationBuffer& part, size_t off, size_t& bytes) const {
+    if (!data_ || failed()) return nullptr;
+    auto& d = *data_;
+    const auto it = d.ranges.find(&part);
+    if (it == d.ranges.end() || off >= it->second.bytes || bytes > it->second.bytes - off) {
+        d.fault = "invalid split K/V range";
+        return nullptr;
+    }
+    if (cancelled && cancelled()) { d.fault = "split restore cancelled"; return nullptr; }
+    const uint64_t pos = it->second.at + off;
+    const size_t index = size_t(pos / d.block);
+    const size_t within = size_t(pos % d.block);
+    if (index != d.cached) {
+        const uint64_t start = pos - within;
+        const size_t n = size_t(std::min<uint64_t>(d.block, d.size - start));
+        if (!d.file->read_at(start, d.buffer.get(), n)) {
+            d.fault = "split K/V read failed";
+            return nullptr;
+        }
+        if (index >= d.hashes.size() || session_hash64(d.buffer.get(), n, 0) != d.hashes[index]) {
+            d.corrupt = true;
+            d.fault = "split K/V block changed after validation";
+            return nullptr;
+        }
+        d.cached = index;
+        if (d.progress) d.progress(start + n, d.size);
+        if (cancelled && cancelled()) { d.fault = "split restore cancelled"; return nullptr; }
+    }
+    bytes = std::min(bytes, d.block - within);
+    return d.buffer.get() + within;
+}
+
+namespace {
 class FileSource {
 public:
     // Two aligned halves of the existing block, not a second allocation on
     // top of the peak that was admitted. The header is always synchronous.
     explicit FileSource(RawFile& f, bool pipeline)
         : buf_(aligned_block()), f_(f), block_(pipeline ? kBlock / 2 : kBlock), data_(buf_.get()) {}
-    ~FileSource() {
+    ~FileSource() { join(); }
+    void join() {
         if (!ahead_) return;
         {
             std::lock_guard<std::mutex> lock(ahead_->mu);
@@ -626,6 +695,25 @@ public:
         }
         ahead_->cv.notify_one();
         ahead_->worker.join();
+        ahead_.reset();
+    }
+    uint64_t position() const { return total_ - have_ + at_; }
+    size_t block_size() const { return block_; }
+    void scan(SessionReadStream::Data& stream, const std::function<bool()>& stop) {
+        scan_ = &stream;
+        stop_ = &stop;
+        stream.hashes.push_back(session_hash64(data_, have_, 0));
+    }
+    Aligned release() { join(); return std::move(buf_); }
+    bool hash_part(SessionHasher& hash, size_t n) {
+        while (n) {
+            if (at_ == have_ && !fill()) return false;
+            const size_t c = std::min(n, have_ - at_);
+            hash.update(data_ + at_, c);
+            at_ += c;
+            n -= c;
+        }
+        return true;
     }
     void prefetch() {
         if (block_ == kBlock || total_ >= expected || have_ != block_) return;
@@ -692,7 +780,10 @@ private:
             if (a.size < block_) return;
         }
     }
+    SessionReadStream::Data* scan_ = nullptr;
+    const std::function<bool()>* stop_ = nullptr;
     bool fill() {
+        if (stop_ && *stop_ && (*stop_)()) return false;
         at_ = 0;
         if (ahead_) {
             if (total_ >= expected || have_ < block_) return false;
@@ -711,6 +802,7 @@ private:
         }
         const uint64_t before = total_;
         total_ += have_;
+        if (scan_ && have_) scan_->hashes.push_back(session_hash64(data_, have_, 0));
         if (progress && total_ > before) (*progress)(total_, expected);
         return have_ > 0;
     }
@@ -824,6 +916,12 @@ struct In {
     SessionError kind = SessionError::invalid;
     size_t kv_layer = 0;
     bool split_frame = false;
+    SessionReadStream::Data* stream = nullptr;
+    bool charge(uint64_t n, size_t unit) {
+        if (!stream || stream->charge(n, unit)) return true;
+        kind = SessionError::memory;
+        return fail("not enough RAM for split session metadata");
+    }
     bool fail(const std::string& m) { if (error.empty()) error = "session file: " + m; return false; }
     bool raw(void* p, size_t c) {
         if (c > left) return fail("payload ends early");
@@ -845,7 +943,7 @@ struct In {
     }
     template<class T> bool vec(std::vector<T>& v, uint64_t limit = UINT64_MAX) {
         uint64_t n = 0;
-        if (!count(n, sizeof(T), limit)) return false;
+        if (!count(n, sizeof(T), limit) || !charge(n, sizeof(T))) return false;
         v.resize((size_t) n);
         return raw(v.data(), (size_t) n * sizeof(T));
     }
@@ -854,6 +952,16 @@ struct In {
         const uint64_t limit = kv_layer < limits.max_kv_bytes.size() ? limits.max_kv_bytes[kv_layer][part] : UINT64_MAX;
         if (!count(n, 1, limit)) return false;
         b = {};
+        if (stream) {
+            if (!charge(1, sizeof(SessionReadStream::Data::Range) + 64)) return false;
+            stream->ranges.emplace(&b, SessionReadStream::Data::Range{f->position(), size_t(n)});
+            if (!f->hash_part(hash, size_t(n))) {
+                kind = SessionError::io;
+                return fail("split K/V scan interrupted: " + f->error());
+            }
+            left -= n;
+            return true;
+        }
         // raw() fills each segment before hashing it. A short read discards
         // the entire temporary image, including any untouched segments.
         if (split_frame) b.resize_for_overwrite((size_t) n);
@@ -865,7 +973,7 @@ struct In {
 bool get_checkpoint(In& in, ConversationCheckpoint& c) {
     if (!in.vec(c.ids, in.limits.max_tokens)) return false;
     uint64_t n = 0;
-    if (!in.count(n, 16, in.limits.max_tokens)) return false;
+    if (!in.count(n, 16, in.limits.max_tokens) || !in.charge(n, sizeof(ConversationImageKey))) return false;
     c.imgs.resize((size_t) n);
     for (auto& k : c.imgs) if (!in.i64(k.start) || !in.u64(k.hash)) return false;
     const auto& m = in.limits.max_state_bytes;   // byte arrays: element and byte counts are the same
@@ -889,10 +997,10 @@ bool get_payload(In& in, SavedConversation& s) {
     if (!get_checkpoint(in, s.live)) return false;
     uint64_t n = 0;
     // a checkpoint is at least 8 counts + used = 72 bytes; a K/V layer at least 7 + 5 = 96
-    if (!in.count(n, 72, in.limits.max_checkpoints)) return false;
+    if (!in.count(n, 72, in.limits.max_checkpoints) || !in.charge(n, sizeof(ConversationCheckpoint))) return false;
     s.checkpoints.resize((size_t) n);
     for (auto& c : s.checkpoints) if (!get_checkpoint(in, c)) return false;
-    if (!in.count(n, 96, in.limits.max_kv_layers)) return false;
+    if (!in.count(n, 96, in.limits.max_kv_layers) || !in.charge(n, sizeof(ConversationKv))) return false;
     s.kv.resize((size_t) n);
     for (auto& k : s.kv) {
         in.kv_layer = (size_t) (&k - s.kv.data());
@@ -1317,6 +1425,7 @@ bool get_stages(In& in, SavedConversation& root, const SessionFileIdentity& id) 
     if (!in.count(count, kFrameBytes, kMaxStages) || count < 2 || count != in.limits.stage_limits.size() + 1)
         return in.fail("wrong stage count");
     if (!valid_arches(id, count)) return in.fail("missing device architecture");
+    if (!in.charge(count - 1, sizeof(SavedConversation))) return false;
     root.stage_images.resize(count - 1);
     for (size_t i = 0; i < count; ++i) {
         uint64_t ordinal = 0, bytes = 0, checksum = 0;
@@ -1333,6 +1442,7 @@ bool get_stages(In& in, SavedConversation& root, const SessionFileIdentity& id) 
             return in.fail("invalid stage size");
         In frame{in.f, SessionHasher(0), bytes, in.error, lim};
         frame.split_frame = true;
+        frame.stream = in.stream;
         if (!get_payload(frame, i ? root.stage_images[i - 1] : root)) { in.kind = frame.kind; return false; }
         if (frame.left) return in.fail("unparsed stage bytes");
         in.left -= bytes;
@@ -1599,11 +1709,19 @@ bool session_file_write(const std::string& path, const SavedConversation& image,
 
 namespace {
 bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
-               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st) {
+               size_t& bytes, std::string& error, const SessionReadLimits& limits, SessionStatus& st,
+               std::unique_ptr<SessionReadStream::Data>& stream) {
     error.clear();
+    if (limits.stream && limits.stream->active()) {
+        st.error = SessionError::io;
+        error = "session file: split stream already in use";
+        return false;
+    }
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
-    RawFile raw;
+    RawFile local;
+    auto owned = limits.stream ? std::make_unique<RawFile>() : nullptr;
+    RawFile& raw = owned ? *owned : local;
     uint64_t size = 0;
     if (!raw.open_session(path, size)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
@@ -1648,13 +1766,29 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
             st.error = SessionError::memory;
-            error = "session file: " + why;
-            return false;
+            if (version != kSplitVersion || !limits.stream || !limits.stream->budget) {
+                error = "session file: " + why;
+                return false;
+            }
+            stream = std::make_unique<SessionReadStream::Data>();
+            stream->size = size;
+            stream->left = limits.stream->budget;
+            stream->block = f.block_size();
+            const uint64_t blocks = (size - 1) / stream->block + 1;
+            if (!stream->charge(1, kBlock + (1u << 20)) || !stream->charge(blocks, sizeof(uint64_t))) {
+                error = "session file: not enough RAM for split transfer buffer";
+                return false;
+            }
+            stream->hashes.reserve(size_t(blocks));
+            stream->progress = limits.progress;
+            f.scan(*stream, limits.stream->cancelled);
+            st.error = SessionError::invalid;
         }
     }
     f.prefetch();
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
+    in.stream = stream.get();
     if (!(version == kSplitVersion ? get_stages(in, parsed, id) : get_payload(in, parsed))) {
         st.error = in.kind; return false;
     }
@@ -1665,6 +1799,10 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     std::memcpy(&ph, t, 8);
     if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return false; }
     if (std::memcmp(t + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return false; }
+    if (stream) {
+        stream->buffer = f.release();
+        stream->file = std::move(owned);
+    }
     image = std::move(parsed);
     bytes = (size_t) size;
     st.error = SessionError::none;
@@ -1677,7 +1815,9 @@ bool session_file_read(const std::string& path, const SessionFileIdentity& id, S
     SessionStatus st;
     bool ok = false;
     try {
-        ok = read_impl(path, id, image, bytes, error, limits, st);
+        std::unique_ptr<SessionReadStream::Data> stream;
+        ok = read_impl(path, id, image, bytes, error, limits, st, stream);
+        if (ok && stream) limits.stream->data_ = std::move(stream);
     } catch (const std::bad_alloc&) {
         error = "session file: out of memory while reading " + path;
         st.error = SessionError::memory;

@@ -291,6 +291,59 @@ int main() {
               back.kv.size() == 1 && back.stage_images[0].kv.size() == 1 &&
               back.kv[0].k.size() == src[0][0].sizes[0] && back.stage_images[0].kv[0].k.size() == src[1][0].sizes[0],
               "native restart reader restores streamed payloads");
+
+        // The second pass must still own the same slot and file. A cancelled
+        // read never advances the persistent LRU or retains a borrowed FD.
+        ConversationSpill::Request request{1, 12, 8};
+        const auto before = store.entry(0).used;
+        limits.admit = [](uint64_t, std::string&) { return false; };
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            ConversationSpill::ReadLease lease(request);
+            SessionReadStream stream;
+            stream.budget = 24u << 20;
+            limits.stream = &stream;
+            SavedConversation result;
+            const bool opened = store.take_serial(serial, id, limits, result, error, &lease);
+            check(opened && stream.active() && lease.current(request), "split restore holds its lease through replay");
+            if (!opened) break;
+            stream.cancelled = [&] { return cancelled || !lease.current(request); };
+            check(!store.drop_serial(serial), "no eviction while replaying");
+            auto copy = [&](const ConversationKv& kv, uint8_t expected) {
+                const auto k = session_kv_parts(kv, &stream)[0];
+                return k.visit(0, k.size(), [&](const uint8_t* p, size_t n, size_t) {
+                    return n && *p == expected && p[n - 1] == expected;
+                });
+            };
+            check(copy(result.kv[0], 11), "transfer first stage");
+            if (attempt == 0) cancelled = true;
+            if (attempt == 1) ++request.generation;
+            const bool ok = copy(result.stage_images[0].kv[0], 12);
+            check(ok == (attempt == 2) && stream.failed() == !ok && !stream.invalid(),
+                  "cancellation or changed slot generation stops the second stage");
+            stream.close();
+            cancelled = false;
+            if (ok) {
+                check(lease.commit(request) && store.entry(0).used > before,
+                      "complete retry commits and promotes the entry");
+            } else {
+                lease.cancel();
+                check(store.entry(0).used == before && store.entry(0).readers == 0,
+                      "abort neither promotes nor pins the entry");
+            }
+        }
+        {
+            SessionReadStream stream;
+            stream.budget = 24u << 20;
+            limits.stream = &stream;
+            ConversationSpill::ReadLease late(request);
+            const auto used = store.entry(0).used;
+            check(store.take_serial(serial, id, limits, back, error, &late), "late-cancel fixture");
+            stream.close();
+            ++request.generation;
+            check(!late.commit(request) && store.entry(0).used == used && store.entry(0).readers == 0,
+                  "retired request after transfer cannot commit");
+        }
+        limits.stream = nullptr;
     }
     {   // restart sizing through spill_start (the start generate.cpp runs): a persistent tier's own files lower the disk's
         // free space; its next start counts them back, so a tier that filled the disk to its floor keeps every entry, and

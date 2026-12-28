@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -218,6 +219,58 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
 
 inline constexpr size_t kMaxSessionStages = 64;  // includes the root stage
 
+// A split read can borrow K/V from the validated file instead of allocating
+// every layer in RAM. The request owns the descriptor and the single block;
+// the image's vectors may move but must not be copied or retained in L1.
+class SessionReadStream {
+public:
+    struct Data;
+    SessionReadStream();
+    ~SessionReadStream();
+    SessionReadStream(const SessionReadStream&) = delete;
+    SessionReadStream& operator=(const SessionReadStream&) = delete;
+    uint64_t budget = 0;  // available bytes above the caller's floor on a full-image refusal
+    std::function<bool()> cancelled;
+    bool active() const { return bool(data_); }
+    bool failed() const;
+    bool invalid() const;
+    const char* error() const;
+    void close();
+    size_t size(const ConversationBuffer& part) const;
+    // The pointer is valid only until the next window. Callers finish each
+    // synchronous transfer before requesting another one.
+    const uint8_t* window(const ConversationBuffer& part, size_t off, size_t& bytes) const;
+private:
+    friend bool session_file_read(const std::string&, const SessionFileIdentity&, SavedConversation&,
+                                  size_t&, std::string&, const struct SessionReadLimits&, SessionStatus*);
+    std::unique_ptr<Data> data_;
+};
+
+// Keep the runtime's validation, transfer and diagnostic readback on the
+// same spans. RAM buffers remain ordinary ConversationBuffers.
+struct SessionKvPart {
+    const ConversationBuffer& part;
+    const SessionReadStream* stream;
+    size_t size() const { return stream ? stream->size(part) : part.size(); }
+    bool empty() const { return size() == 0; }
+    template<class Fn> bool visit(size_t at, size_t count, Fn fn) const {
+        if (!stream) return part.visit(at, count, fn);
+        const auto length = size();
+        if (at > length || count > length - at) return false;
+        while (count) {
+            size_t n = count;
+            const auto* p = stream->window(part, at, n);
+            if (!p || !n || !fn(p, n, at)) return false;
+            at += n;
+            count -= n;
+        }
+        return true;
+    }
+};
+inline std::array<SessionKvPart, 5> session_kv_parts(const ConversationKv& k, const SessionReadStream* stream) {
+    return {{{k.k, stream}, {k.v, stream}, {k.k_scale, stream}, {k.v_scale, stream}, {k.pooled, stream}}};
+}
+
 // What a read checks before it allocates.  Every count is checked against the bytes left in the payload and against
 // these limits BEFORE its array is allocated; the defaults accept whatever the payload can hold.  The engine sets all
 // of them from its runtime (conversation_session_read_limits), and then the file size is bounded too.
@@ -242,6 +295,7 @@ struct SessionReadLimits {
     // carves, never infer stage count or allocation budgets from a disk record.
     std::vector<SessionReadLimits> stage_limits;
     uint64_t draft_width = 0;  // opt in to a bounded DFlash2 log trailer on split files only
+    SessionReadStream* stream = nullptr;  // only an automatic split restore can opt in
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

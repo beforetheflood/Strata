@@ -361,6 +361,19 @@ int main() {
             check(session_file_write(path.string(), meta, id, bytes, error, opts) &&
                   bytes == raw.size() && slurp(path) == raw, "streamed split matches captured v2 byte for byte");
             check(session_file_size(meta, opts) == bytes && session_file_size(meta) < bytes, "count external K/V before reservation");
+            SessionReadStream stream;
+            auto tight = l;
+            tight.stream = &stream;
+            tight.admit = [](uint64_t, std::string&) { return false; };
+            SessionStatus st;
+            stream.budget = (17u << 20) + sizeof(uint64_t);
+            check(!session_file_read(path.string(), id, out, rd, error, tight, &st) &&
+                  st.error == SessionError::memory && !stream.active() && same(a, out),
+                  "split metadata must also fit above the floor");
+            stream.budget = 24u << 20;
+            tight.admit = [](uint64_t, std::string&) { return true; };
+            check(session_file_read(path.string(), id, out, rd, error, tight) &&
+                  !stream.active() && same(a, out), "ordinary admission still materializes the whole image");
             check(!session_file_write(path.string(), a, id, bytes, error, opts), "reject K/V supplied twice");
             {
                 auto interrupted = sources;
@@ -424,6 +437,38 @@ int main() {
             int status = 0;
             check(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
                   "stream two stages under a 24 MiB additional address-space limit");
+            const pid_t reader = ::fork();
+            if (!reader) {
+                long pages = 0;
+                std::ifstream("/proc/self/statm") >> pages;
+                struct rlimit rl {};
+                rl.rlim_cur = rl.rlim_max = rlim_t(pages) * ::sysconf(_SC_PAGESIZE) + (24u << 20);
+                if (pages <= 0 || ::setrlimit(RLIMIT_AS, &rl)) ::_exit(20);
+                auto low = l;
+                low.admit = [](uint64_t n, std::string&) { return n <= (24u << 20); };
+                SavedConversation meta;
+                SessionStatus state;
+                if (session_file_read(path, id, meta, rd, error, low, &state) ||
+                    state.error != SessionError::memory) ::_exit(21);
+                SessionReadStream stream;
+                stream.budget = 24u << 20;
+                low.stream = &stream;
+                if (!session_file_read(path, id, meta, rd, error, low) || !stream.active()) ::_exit(22);
+                for (size_t i = 0; i < 2; ++i) {
+                    const auto& kv = i ? meta.stage_images[0].kv[0] : meta.kv[0];
+                    const auto k = session_kv_parts(kv, &stream)[0];
+                    size_t seen = 0;
+                    if (!kv.k.empty() || k.size() != span || !k.visit(0, span,
+                        [&](const uint8_t* data, size_t n, size_t at) {
+                            if (at != seen || n > (16u << 20)) return false;
+                            seen += n;
+                            return std::all_of(data, data + n, [i](uint8_t x) { return x == 37 + i; });
+                        }) || seen != span) ::_exit(23);
+                }
+                ::_exit(0);
+            }
+            check(reader > 0 && ::waitpid(reader, &status, 0) == reader && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "stream both stages after reopen with the same 24 MiB address-space limit");
             SavedConversation recovered;
             check(session_file_read(path, id, recovered, rd, error, l) && recovered.stage_images.size() == 1,
                   "read low-memory capture");
@@ -561,6 +606,34 @@ int main() {
         other.stage_arch[0] = "cuda:sm_75";
         check(rejects(p, other, "architecture", l), "early rejection joins the split reader");
 #ifndef _WIN32
+        {
+            SessionReadStream stream;
+            auto low = l;
+            low.stream = &stream;
+            low.admit = [](uint64_t, std::string&) { return false; };
+            stream.budget = 24u << 20;
+            SavedConversation meta;
+            check(session_file_read(p.string(), id, meta, rd, error, low) && stream.active(),
+                  "second pass: validate both stages");
+            if (stream.active()) {
+                auto send = [](const uint8_t*, size_t, size_t) { return true; };
+                const auto first = session_kv_parts(meta.kv[0], &stream)[0];
+                check(first.visit(0, first.size(), send), "second pass: first stage delivered");
+                std::fstream io(p, std::ios::in | std::ios::out | std::ios::binary);
+                const size_t at = written / 2;
+                char original;
+                io.seekg(at);
+                io.get(original);
+                io.seekp(at);
+                io.put(char(original ^ 1)).flush();
+                const auto second = session_kv_parts(meta.stage_images[0].kv[0], &stream)[0];
+                check(io && !second.visit(0, second.size(), send) && stream.invalid(),
+                      "changed second stage after the first transfer stops replay");
+                io.seekp(at);
+                io.put(original).flush();
+                stream.close();
+            }
+        }
         l.admit = [&](uint64_t bytes, std::string&) {
             check(bytes == session_read_peak_bytes(written), "split prefetch shares the admitted buffer");
             fs::resize_file(p, (18u << 20) + 3);
