@@ -485,6 +485,9 @@ void incremental(const fs::path& root) {
         check(!store.put(unrelated, id, error, nullptr, least, &kind) && kind == SessionError::storage && store.size() == 2 && disk() == all,
               "split floor: not even an empty tier has the room: refused, nothing deleted");
         total = floor + size + last.bytes + last.index_bytes - missing;   // room with the older one gone; or a byte less
+        if (missing)
+            check(!store.put(unrelated, id, error, nullptr, least, &kind, second) && kind == SessionError::storage && store.size() == 2 && disk() == all,
+                  "split floor: the older one's shared groups are not room while the other is kept: refused, nothing deleted");
         check(store.put(unrelated, id, error, nullptr, least, &kind) && total - disk() >= floor && store.size() == 2 - missing &&
               bool(store.find(second)) == !missing && (missing || verify(second, b)) && store.bytes() == disk(),
               "split floor: shared groups count as freed only with their last user");
