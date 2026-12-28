@@ -70,6 +70,10 @@ bool ncx_load_image_rgb(const std::string& path, int target_h, int target_w, std
 // "avx512" | "avx2" | "scalar": the kernel set the CPU path uses on this machine (env NCXV_NO_AVX512=1 skips AVX-512)
 const char* ncx_vision_cpu_isa();
 
+// Match the native grid from the header before deciding which pictures
+// actually need encoding.
+int ncx_image_token_count(const std::string& path, int max_side = 1540);
+
 // Prompt tokens of one image in the mistral_common layout: each of the grid_h rows is grid_w x [IMG] (10) followed by
 // [IMG_BREAK] (12), and the very last token is [IMG_END] (13) instead of the last [IMG_BREAK]; grid_h*(grid_w+1) tokens.
 // emb_row[t] = the encoder output row that replaces token t's embedding, or -1 ([IMG_BREAK] / [IMG_END] keep their

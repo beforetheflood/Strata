@@ -52,7 +52,25 @@ void coeffs(int in, int out, std::vector<int>& lo, std::vector<int>& cnt, std::v
 
 inline float clip8(double v) { return (float)std::min(255.0, std::max(0.0, std::floor(v + 0.5))); }
 
+void fitted_grid(int w, int h, int max_side, int& tw, int& th) {
+    double ww = w, hh = h;
+    const double ratio = std::max(hh / max_side, ww / max_side);
+    if (ratio > 1.0) {
+        ww = std::round(ww / ratio);
+        hh = std::round(hh / ratio);
+    }
+    tw = ((int)ww - 1) / 28 * 28 + 28;
+    th = ((int)hh - 1) / 28 * 28 + 28;
+}
+
 }  // namespace
+
+int ncx_image_token_count(const std::string& path, int max_side) {
+    int w, h, comp, tw, th;
+    if (!stbi_info(path.c_str(), &w, &h, &comp) || w <= 0 || h <= 0 || (long long)w * h > kMaxImagePixels) return 0;
+    fitted_grid(w, h, max_side, tw, th);
+    return (tw / 28) * (th / 28);
+}
 
 bool ncx_load_image_rgb(const std::string& path, int th, int tw, std::vector<float>& chw, int* out_h, int* out_w, int max_side) {
     int w = 0, h = 0, comp = 0;
@@ -70,16 +88,7 @@ bool ncx_load_image_rgb(const std::string& path, int th, int tw, std::vector<flo
         for (int c = 0; c < 3; ++c) rgb[i * 3 + c] = clip8(px[i * 4 + c] * a + 255.0f * (1.0f - a));
     }
     stbi_image_free(px);
-    if (th <= 0 || tw <= 0) {
-        double ww = w, hh = h;
-        const double ratio = std::max(hh / max_side, ww / max_side);
-        if (ratio > 1.0) {
-            ww = std::round(ww / ratio);
-            hh = std::round(hh / ratio);
-        }
-        tw = ((int)ww - 1) / 28 * 28 + 28;
-        th = ((int)hh - 1) / 28 * 28 + 28;
-    }
+    if (th <= 0 || tw <= 0) fitted_grid(w, h, max_side, tw, th);
     // horizontal pass then vertical pass (PIL order), 8-bit rounding between
     std::vector<float> tmp((size_t)h * tw * 3), dst((size_t)th * tw * 3);
     if (tw == w) tmp = rgb;
