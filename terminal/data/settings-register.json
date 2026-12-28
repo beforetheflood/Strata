@@ -93187,26 +93187,68 @@
    ],
    "reads": [
     {
-     "file": "engine/src/program/generate.cpp",
-     "line": 16697,
+     "file": "engine/src/dsv41/ds4_main.cpp",
+     "line": 911,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/glimmer/glimmer_spill.cpp",
+     "line": 152,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash/run/hy4_snapshot.cpp",
+     "line": 266,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/hy4flash_gguf/conversation_cache.cpp",
+     "line": 81,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/inkling2/ink_conv_disk.cpp",
+     "line": 250,
+     "backend": "cuda-hip",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/nemochonk/ncx/ncx_conv_disk.cpp",
+     "line": 314,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/src/program/generate.cpp",
-     "line": 16738,
+     "line": 18743,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/program/generate.cpp",
+     "line": 18787,
+     "backend": "cuda-hip",
+     "fn": "value"
+    },
+    {
+     "file": "engine/src/qwen35/q36_engine.cu",
+     "line": 5395,
      "backend": "cuda-hip",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8826,
+     "line": 9198,
      "backend": "sycl",
      "fn": "getenv"
     },
     {
      "file": "engine/sycl/src/program/generate.cpp",
-     "line": 8862,
+     "line": 9234,
      "backend": "sycl",
      "fn": "getenv"
     }
@@ -93214,7 +93256,20 @@
    "parse": "string",
    "default_state": null,
    "code_default": null,
-   "engine_sets": [],
+   "engine_sets": [
+    {
+     "file": "engine/src/glimmer/tests/glimmer_spill_test.cpp",
+     "line": 20
+    },
+    {
+     "file": "engine/src/glimmer/tests/glimmer_spill_test.cpp",
+     "line": 22
+    },
+    {
+     "file": "engine/src/glimmer/tests/glimmer_spill_test.cpp",
+     "line": 23
+    }
+   ],
    "engine_defaults": [],
    "launch_files": [],
    "launch_sets": [],
@@ -93224,7 +93279,7 @@
    ],
    "status": "default",
    "owner": "program",
-   "note": "The server binds split snapshots to the tokenizer, template and picture processing. A missing or invalid digest disables only split spill.",
+   "note": "The server binds SSD entries to the tokenizer, template and input settings with a 64-character lowercase hex digest. Split spill requires it. An invalid digest never selects a cache for raw token IDs.",
    "retire_after": "",
    "retired_in": ""
   },
