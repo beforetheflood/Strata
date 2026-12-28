@@ -241,6 +241,11 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_compile_features(conversation_spill_test PRIVATE cxx_std_17)
   target_link_libraries(conversation_spill_test PRIVATE Threads::Threads)   # (P2 step 2c: the background writer)
   add_test(NAME conversation_spill_test COMMAND conversation_spill_test)
+  add_executable(q36_snapshot_test src/qwen35/q36_snapshot_test.cpp src/qwen35/q36_snapshot.cpp
+                 src/core/conversation_file.cpp src/core/conversation_memory.cpp)
+  target_include_directories(q36_snapshot_test PRIVATE include)
+  target_link_libraries(q36_snapshot_test PRIVATE Threads::Threads)
+  add_test(NAME q36_snapshot_test COMMAND q36_snapshot_test)
   # The storage policy must work without linking the native session codec.
   add_executable(snapshot_provider_test src/core/snapshot_provider_test.cpp)
   target_include_directories(snapshot_provider_test PRIVATE include)

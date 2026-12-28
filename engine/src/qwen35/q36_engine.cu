@@ -40,6 +40,7 @@
 #include "strata/qwen35/expert_info.hpp"
 #include "strata/qwen35/hybrid_fit.hpp"
 #include "q36_kernels.cuh"
+#include "q36_snapshot.hpp"
 #if defined(STRATA_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -51,6 +52,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -1563,12 +1565,7 @@ template <class T> T* dalloc_t(size_t n) {
     return p;
 }
 
-/// A picture in a prompt: its first cell, its rows, and the hash the conversation cache compares it by.
-struct ImgKey {
-    int64_t cell = 0, n = 0;
-    uint64_t hash = 0;
-    bool operator==(const ImgKey& o) const { return cell == o.cell && n == o.n && hash == o.hash; }
-};
+using strata::qwen35::ImgKey;
 
 struct Engine {
     const Model* m = nullptr;
@@ -1762,6 +1759,9 @@ struct Engine {
         std::vector<Ckpt> ckpts;            // the GDN checkpoint ring (empty until the feature is on and a save happens)
         int ckpt_next = 0;                  // the ring's next slot
         int64_t ckpt_last_k = -1;           // the last interval multiple a checkpoint was taken at
+        // The MTP prompt pass fills every row. A verifying step can leave
+        // unreplayed proposals, and a non-MTP batch window leaves holes.
+        size_t draft_prefix = 0;
     };
     std::vector<Sess> sess;
     int n_sess = 1, cur = 0;
@@ -2275,13 +2275,20 @@ struct Engine {
         s0.ckpts.clear();
         s0.ckpt_next = 0;
         s0.ckpt_last_k = -1;
+        s0.draft_prefix = 0;
     }
 
     /// The newest GDN checkpoint of session ss at or below `l` (its position), or -1.
-    int64_t ckpt_at_or_below(const Sess& ss, size_t l) const {
+    int64_t ckpt_at_or_below(const Sess& ss, size_t l, const std::vector<ImgKey>* incoming) const {
         int64_t best = -1;
-        for (const Ckpt& c : ss.ckpts)
-            if (c.pos > best && (size_t) c.pos <= l) best = c.pos;
+        for (const Ckpt& c : ss.ckpts) {
+            if (c.pos <= best || (size_t) c.pos > l) continue;
+            // The common prefix can contain a whole picture while a chunk
+            // checkpoint cuts through it. Compare only complete boundaries
+            // against SSD, including when raw IDs replace a held picture.
+            if (incoming && (!image_boundary(ss.imgs, c.pos) || !image_boundary(*incoming, c.pos))) continue;
+            best = c.pos;
+        }
         return best;
     }
     /// The checkpoints session ss holds.
@@ -3944,6 +3951,7 @@ struct Engine {
         b.ckpts = a.ckpts;   // the GDN checkpoints travel with the state (a conversation read alone, continued in a slot)
         b.ckpt_next = a.ckpt_next;
         b.ckpt_last_k = a.ckpt_last_k;
+        b.draft_prefix = a.draft_prefix;
         if (dst == cur) load_cur();
     }
     int hybrid_swaps_after_prompt = 2048;
@@ -4640,7 +4648,7 @@ struct ImgReq {
 /// picture's cells take (t, h, w) = (p, p + row, p + column) and the text after it continues at p + max(nx, ny).  "" or
 /// the error.  `keys`: the server's key for each picture (img_keys=), else the embeddings' hash.
 std::string build_images(const std::string& path, const std::vector<int32_t>& ids, int64_t n_embd,
-                         const std::vector<uint64_t>& keys, ImgReq& r) {
+                         const std::vector<uint64_t>& keys, ImgReq& r, bool verify_rows = false) {
     struct Img { int64_t n, nx, ny; size_t off; };
     std::vector<Img> imgs;
     std::FILE* f = std::fopen(path.c_str(), "rb");
@@ -4681,9 +4689,10 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
             const int64_t grid[3] = {im.n, im.nx, im.ny};
             h = fnv1a(grid, sizeof grid);
             if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
-            else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
+            if (verify_rows || keys.size() != imgs.size())
+                h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
         }
-        r.imgs.push_back({i, im.n, h});
+        r.imgs.push_back({i, im.n, h, int32_t(p + std::max(im.nx, im.ny) - i - im.n)});
         for (int64_t j = 0; j < im.n; ++j)
             if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
                 return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
@@ -4724,6 +4733,7 @@ struct Slot {
 /// control lines.
 struct Serve {
     Engine& E;
+    std::unique_ptr<strata::qwen35::SessionDisk> disk;
     std::mutex mu;
     std::condition_variable cv;
     std::deque<std::string> lines;
@@ -4950,8 +4960,8 @@ struct Serve {
     }
 
     /// The longest common prefix of session ss's held tokens and `ids`, with the picture rule: a prefix that ends inside
-    /// a picture is pulled back to that picture's start, and the pictures wholly inside the prefix must be the arriving
-    /// ones (else 0).  It works whether the held run is shorter or longer than the prompt.
+    /// a picture is pulled back to its start. With SSD enabled, compare resident checkpoints before the first
+    /// changed picture too; otherwise keep the native all-or-nothing picture match.
     size_t match_len(const Engine::Sess& ss, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs) const {
         size_t L = 0;
         const size_t n = std::min(ss.live.size(), ids.size());
@@ -4966,7 +4976,9 @@ struct Serve {
             if (k.cell + k.n <= (int64_t) L) arriving.push_back(k);
         for (const ImgKey& k : ss.imgs)
             if (k.cell + k.n <= (int64_t) L) held.push_back(k);
-        return arriving == held ? L : 0;
+        if (arriving == held) return L;
+        if (!disk) return 0;
+        return image_rewind_limit(ss.imgs, imgs, L, ids.size(), E.mtp_d ? &ss.draft_prefix : nullptr);
     }
 
     /// The length a request can resume session ss at.  With GDN checkpoints on: the whole held run when it starts the
@@ -4981,7 +4993,7 @@ struct Serve {
         const size_t last = ids.size() - 1;   // the last prompt token is always read (its logits pick the first)
         if (L > last) L = last;
         if (L == ss.live.size()) return L;    // the held run is exactly this prefix: its own state resumes it
-        const int64_t p = E.ckpt_at_or_below(ss, L);
+        const int64_t p = E.ckpt_at_or_below(ss, L, disk ? &imgs : nullptr);
         return p > 0 ? (size_t) p : 0;
     }
 
@@ -4999,6 +5011,32 @@ struct Serve {
             if (lru < 0 || ss.used < E.sess[(size_t) lru].used) lru = i;
         }
         return best >= 0 ? best : free_empty >= 0 ? free_empty : lru;
+    }
+
+    // Admission and slot handover happen on this thread, never in a worker.
+    // Preserve an idle destination before either reset or a cross-slot copy.
+    size_t spill(int s, size_t& resident, bool park_on_miss, bool batch,
+                 const std::vector<int32_t>& ids, const ImgReq& ir) {
+        auto& ss = E.sess[(size_t)s];
+        if (!disk || ss.active) return 0;
+        try {
+            strata::qwen35::HeldSession old{ss.live, ss.imgs, E.mtp_d ? ss.draft_prefix : ss.live.size(), {}};
+            for (const auto& c : ss.ckpts)
+                if (c.pos > 0 && c.buf.p) old.ring.push_back({size_t(c.pos), c.buf.p, c.buf.n * 4});
+            return disk->replace(s, old, ids, ir.imgs, resident, park_on_miss, [&] {
+                if (!stop.load() && batch) {
+                    // BSTOP is normally consumed at the next chunk boundary.
+                    // Don't acknowledge a disk transfer to a cancelled slot.
+                    std::lock_guard<std::mutex> lock(mu);
+                    for (const auto& line : lines)
+                        if (line.rfind("BSTOP ", 0) == 0 && std::atoi(line.c_str() + 6) == s) {
+                            stop.store(true);
+                            break;
+                        }
+                }
+                return stop.load();
+            });
+        } catch (const std::bad_alloc&) { return 0; }
     }
 
     void request(const std::string& line) {
@@ -5085,28 +5123,41 @@ struct Serve {
         if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); std::fflush(stdout); return; }
         ImgReq ir;
         if (geni) {
-            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir);
+            const std::string ve = build_images(emb, ids, E.m->g.n_embd, img_keys, ir, bool(disk));
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
         stop.store(false);
         // ---- the session: the held state continues when the request extends it (or resumes from a GDN checkpoint)
         const int s = adm ? slot : pick_session(ids, ir.imgs);
         Engine::Sess& ss = E.sess[(size_t) s];
-        size_t reuse = resume_len(ss, ids, ir.imgs);
+        const size_t local = resume_len(ss, ids, ir.imgs);
+        size_t reuse = local;
+        int src = -1;
         if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
-            int src = -1;
-            size_t best = reuse;
             for (int i = 0; i < E.n_sess; ++i) {
                 if (i == s || E.sess[(size_t) i].active) continue;
                 const size_t l = resume_len(E.sess[(size_t) i], ids, ir.imgs);
-                if (l > best) { best = l; src = i; }
-            }
-            if (src >= 0) {
-                E.copy_session(src, s);
-                reuse = best;
+                if (l > reuse) { reuse = l; src = i; }
             }
         }
+        // Compare before overwriting the destination. A resident hit alone
+        // need not park anything unless a different slot will displace it.
+        const bool park = !reuse || (src >= 0 && local < ss.live.size());
+        const size_t restored = disk ? spill(s, reuse, park, adm, ids, ir) : 0;
+        if (!restored && reuse && src >= 0) E.copy_session(src, s);
         E.select(s);
+        if (restored) {
+            reuse = restored;
+            E.pos = ss.pos = int64_t(reuse);
+            ss.live.assign(ids.begin(), ids.begin() + reuse);
+            ss.imgs.clear();
+            for (const auto& image : ir.imgs)
+                if (image.cell + image.n <= int64_t(reuse)) ss.imgs.push_back(image);
+            ss.ckpts.clear();
+            ss.ckpt_next = 0;
+            ss.ckpt_last_k = -1;
+            ss.draft_prefix = reuse;
+        }
         if (reuse == 0) {
             E.reset();   // (no prefix, or none the session holds a GDN checkpoint at or below: read the prompt afresh)
             ss.live.clear();
@@ -5160,6 +5211,14 @@ struct Serve {
         }
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
+        if (disk) {
+            // A rolled-back suffix (or an unseeded single decode-graph row)
+            // cannot certify the draft cells of the next snapshot.
+            ss.draft_prefix = reuse <= ss.draft_prefix && fresh > 1
+                                  ? reuse + size_t(got) : std::min(ss.draft_prefix, reuse);
+            if (cancelled && cut) ss.draft_prefix = 0;
+            if (!cancelled) disk->saw_prompt(fresh, prompt_ms);
+        }
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
@@ -5329,14 +5388,68 @@ struct Serve {
     }
 };
 
-int serve(Engine& E) {
+using strata::qwen35::SpillOptions;
+
+std::unique_ptr<strata::qwen35::SessionDisk> open_disk(Engine& E, const SpillOptions& opt,
+                                                      const std::string& model) {
+    const char* frontend = std::getenv("STRATA_SPILL_FRONTEND_SHA256");
+    if (!frontend) return {};
+    cudaDeviceProp prop{};
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || cudaGetDeviceProperties(&prop, device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return {};
+    }
+#if defined(STRATA_USE_HIP)
+    if (!prop.gcnArchName[0]) return {};
+    std::string runtime = std::string("hip:") + prop.gcnArchName;
+#else
+    if (!prop.major) return {};
+    std::string runtime = "cuda:sm_" + std::to_string(prop.major) + std::to_string(prop.minor);
+#endif
+    for (int64_t x : std::vector<int64_t>{E.draft_n, E.use_graph, E.bmtp, E.vision, E.ckpt_every,
+                                          E.use_pf, E.use_mmq, E.main_hybrid, E.hybrid_t})
+        runtime += ":" + std::to_string(x);
+    const auto& g = E.m->g;
+    const auto width = size_t(g.head_dim);
+    strata::qwen35::SnapshotLayout layout{E.ctx, E.tmax, int(g.n_head_kv), int(width), E.kv_mode, E.mtp_d,
+        E.ckpt_n, kv_row_bytes(width, E.kv_mode), kv_scale_bytes(width, E.kv_mode), {}, {}, {}, {}};
+    layout.download = [&](void* dst, const void* src, size_t n) {
+        CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyDeviceToHost, E.st));
+    };
+    layout.upload = [&](void* dst, const void* src, size_t n) {
+        CK(cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, E.st));
+    };
+    layout.fence = [&] { CK(cudaStreamSynchronize(E.st)); };
+    for (const auto& ss : E.sess) {
+        auto& slot = layout.slots.emplace_back();
+        for (size_t i = 0; i < ss.conv.size(); ++i) {
+            if (ss.conv[i]) {
+                slot.recurrent.push_back({ss.conv[i], size_t(g.ssm_conv_channels) * (g.ssm_d_conv - 1) * 4});
+                slot.recurrent.push_back({ss.S[i], size_t(g.ssm_v_heads) * g.ssm_state_size * g.ssm_state_size * 4});
+            } else if (i < E.m->layers.size() || E.mtp_d) {
+                slot.attention.push_back({ss.kc[i], ss.vc[i], ss.ksc[i], ss.vsc[i]});
+            }
+        }
+        slot.recurrent.push_back({ss.hlast, size_t(g.n_embd) * 4});
+    }
+    return strata::qwen35::SessionDisk::open(std::move(layout), opt, model, frontend, runtime);
+}
+
+int serve(Engine& E, const SpillOptions& opt, const std::string& model) {
     Serve sv(E);
+    if (opt.mib && !opt.directory.empty()) {
+        try { sv.disk = open_disk(E, opt, model); }
+        catch (const std::bad_alloc&) {}
+        std::fprintf(stderr, "strata-q36: SSD conversation cache %s\n", sv.disk ? "enabled" : "unavailable");
+    }
     return sv.run();
 }
 
 }  // namespace
 
 int strata::qwen35::run(int argc, char** argv) {
+    SpillOptions disk;
     std::string model, tokens, force, dump_full, emb_file, dump_profile, expert_profile;
     int peer_device = -1, peer_slots = 0, peer_reserve = 600;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
@@ -5353,6 +5466,23 @@ int strata::qwen35::run(int argc, char** argv) {
         };
         // strata's names where they mean the same thing (the family switch passes strata's command line on)
         if (a == "--model" || a == "--native") model = next();
+        else if (a == "--conversation-spill-dir") disk.directory = next();
+        else if (a == "--conversation-spill-persist") disk.persist = true;
+        else if (a == "--conversation-spill-mib" || a == "--conversation-cache-min-tokens" ||
+                 a == "--conversation-cache-min-free-mib" || a == "--session-min-free-mib") {
+            const auto value = next();
+            uint64_t parsed = 0;
+            const auto end = value.data() + value.size();
+            const auto result = std::from_chars(value.data(), end, parsed);
+            if (result.ec != std::errc{} || result.ptr != end || parsed > (UINT64_MAX >> 20)) {
+                std::fprintf(stderr, "strata-q36: invalid %s\n", a.c_str());
+                return 2;
+            }
+            if (a == "--conversation-spill-mib") disk.mib = parsed;
+            else if (a == "--conversation-cache-min-tokens") disk.min_tokens = parsed;
+            else if (a == "--conversation-cache-min-free-mib") disk.ram_floor_mib = parsed;
+            else disk.disk_floor_mib = parsed;
+        }
         else if (a == "--max-new") n_gen = std::atoi(next().c_str());
         else if (a == "--no-token-graph") graph = false;
         else if (a == "--pool-workers") cpu_threads = std::atoi(next().c_str());
@@ -5559,7 +5689,7 @@ int strata::qwen35::run(int argc, char** argv) {
     E.bmtp = (batch_mtp || (std::getenv("STRATA_BATCH_MTP") != nullptr && std::string(std::getenv("STRATA_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "strata-q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E);
+    if (serve_mode) return serve(E, disk, model);
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));

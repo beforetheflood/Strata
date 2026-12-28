@@ -53,6 +53,21 @@ picture). A different picture starts that conversation again.
 | CPU, 32 threads (R9700 box) | 0.9 s / 1.1 s | none |
 | CPU, 10 threads (3060 box) | 1.6 s / 2.1 s | none |
 
+## Parking displaced conversations on SSD
+
+To save a slot before an unrelated prompt replaces it, put
+`--conversation-spill-dir /path/to/cache --conversation-spill-mib 8192` in the engine arguments.
+Both are required. Add `--conversation-spill-persist` to keep completed snapshots across restarts.
+Without that flag the cache is private to this process. The Python server supplies the tokenizer,
+template and projector identity. Without a valid identity the engine keeps serving without SSD.
+
+An idle slot on the device wins first. On a miss the engine can resume the saved prefix in any slot.
+It restores the recurrent state, attention rows and scales, including MTP rows only up to a confirmed
+boundary. It checks picture positions, grids and embeddings. If the tail has unseeded drafts, the
+engine resumes at an earlier complete checkpoint and reads the remaining prompt again. The native
+checkpoint ring stays in place. The engine can skip a write if copying costs more than a new prompt
+read, the snapshot exceeds the budget, or the host or filesystem would run low on space.
+
 ## Several requests at once
 
 `"parallel": N` in the model's config (`strata-qwen36-<size>.json`) or `--parallel N` makes the engine keep N
