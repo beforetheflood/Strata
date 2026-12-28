@@ -136,6 +136,9 @@ using SessionPhase = std::function<void(const char* phase, uint64_t bytes)>;
 // 4 MiB (a slow disk or network folder at 4 MiB/s), at most an hour.  1.2 GB: 345 s.
 int64_t session_phase_limit_s(uint64_t bytes);
 
+struct SessionKvSource;
+using SessionStageSources = std::vector<std::vector<SessionKvSource>>;
+
 // Optional knobs of a write.
 struct SessionWriteOptions {
     // the free-space PREFLIGHT: refused when the disk has less than the new file plus this many bytes free before the
@@ -148,6 +151,9 @@ struct SessionWriteOptions {
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
     bool new_entry = false;  // spill never replaces a name; manual SAVE still does
+    // Borrowed only during synchronous split capture. One source list per stage, root first.
+    const SessionStageSources* split_kv = nullptr;
+    std::function<bool()> cancelled;  // checked between blocks and before publication
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -157,7 +163,7 @@ struct SessionWriteOptions {
 // false with `status->published`: the new file is at `path` (the old one is gone), its directory entry may not
 // survive a power loss.  A filesystem that cannot flush a folder (EINVAL) is not a failure; `status` says so.
 // Count bytes without allocating or reading any K/V buffers.
-uint64_t session_file_size(const SavedConversation& image);
+uint64_t session_file_size(const SavedConversation& image, const SessionWriteOptions& options = {});
 
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
@@ -173,6 +179,10 @@ struct SessionKvSource {
     std::array<size_t, 5> sizes{};
     std::function<bool(size_t part, size_t offset, void* dst, size_t n)> read;
     std::function<std::string()> error;
+
+    // The caller has validated this retained layer against the same session.
+    // Borrow only complete unchanged pages/rows until the synchronous write ends.
+    void reuse_prefix(const ConversationKv& retained, int64_t unchanged, int64_t index_block);
 };
 // `meta` carries everything but the K/V (meta.kv must be empty); `kv` supplies the layers in order.
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
@@ -195,6 +205,10 @@ struct SessionSaveLive {
 // one inside the captured image), the copied live state with its token and image lists, the K/V source directory,
 // the 16 MiB write buffer and 1 MiB for the small vectors.
 uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const SessionSaveLive& live);
+// Automatic split spills keep all stages' state and checkpoints (already counted in plan),
+// plus the root's in-memory index and serialized sidecar. No K/V payload copy.
+uint64_t session_split_save_peak_bytes(SessionSaveLive plan, uint64_t tokens, uint64_t images,
+                                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t history);
 // The SAVE's RAM PREFLIGHT, BEFORE anything is copied: `admit` is asked for session_save_peak_bytes; only when it
 // agrees is the deepest checkpoint copied into `out`.  On a refusal nothing was allocated, `out` is empty, `chain`
 // and the live state are untouched and no file was opened.  Not a reservation.

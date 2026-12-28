@@ -18,6 +18,18 @@ struct ConversationStateProvider {
                (!require_draft || s.draft_history.width);
     }
 
+    // A failed disk write can be skipped. A failed device copy has the same
+    // error path as a full capture, even when it happened inside the writer.
+    static bool sources_ok(const SessionStageSources& stages, std::string& error) {
+        for (const auto& layers : stages)
+            for (const auto& layer : layers) {
+                if (!layer.error) continue;
+                auto why = layer.error();
+                if (!why.empty()) { error = std::move(why); return false; }
+            }
+        return true;
+    }
+
     // Derive limits from the runtime, not the file. Keep admission and progress
     // callbacks on the root. Device selection stays in the runtime callback.
     template<class Configure>
@@ -73,7 +85,7 @@ struct ConversationStateProvider {
     }
 
     static uint64_t resident_bytes(const Image& s) { return s.bytes(); }
-    static uint64_t encoded_bytes(const Image& s, const WriteOptions&) { return session_file_size(s); }
+    static uint64_t encoded_bytes(const Image& s, const WriteOptions& opts) { return session_file_size(s, opts); }
 
     static bool write(const std::string& path, const Image& s, const SessionFileIdentity& id,
                       size_t& written, std::string& error, WriteOptions opts, SessionStatus* status) {

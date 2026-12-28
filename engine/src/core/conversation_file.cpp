@@ -591,10 +591,12 @@ public:
     std::optional<Ticker> progress;
     SessionPhase phase;
     uint64_t expected = 0;
+    std::function<bool()> cancelled;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
 private:
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
+        if (cancelled && cancelled()) { fail_with(ECANCELED); return false; }
         if (write_fault) { fail_with(write_fault); return false; }
         if (!f_.write_all(buf_.get(), used_)) return false;
         used_ = 0;
@@ -1258,12 +1260,26 @@ bool valid_arches(const SessionFileIdentity& id, size_t count) {
            });
 }
 
-void put_stages(Out& o, const SavedConversation& root, const SessionFileIdentity* id = nullptr) {
+bool valid_sources(const SavedConversation& root, const SessionStageSources& sources) {
+    if (root.stage_images.empty() || sources.size() != root.stage_images.size() + 1 ||
+        !stages_agree(root)) return false;
+    for (size_t i = 0; i < sources.size(); ++i) {
+        const auto& part = i ? root.stage_images[i - 1] : root;
+        if (!part.kv.empty()) return false;
+        for (const auto& layer : sources[i])
+            if (!layer.read) return false;
+    }
+    return true;
+}
+
+void put_stages(Out& o, const SavedConversation& root, const SessionStageSources* sources,
+                const SessionFileIdentity* id = nullptr) {
     o.u64(1 + root.stage_images.size());
     for (size_t i = 0; o.ok && i <= root.stage_images.size(); ++i) {
         const auto& part = i ? root.stage_images[i - 1] : root;
         Out size;
-        put_payload(size, part);
+        const auto* layers = sources ? &(*sources)[i] : nullptr;
+        put_payload(size, part, layers);
         if (size.overflow) { o.overflow = true; o.ok = false; return; }
         o.u64(i);
         char arch[kArchBytes]{};
@@ -1275,8 +1291,13 @@ void put_stages(Out& o, const SavedConversation& root, const SessionFileIdentity
             Out frame;
             frame.f = o.f;
             frame.hash = &hash;
-            put_payload(frame, part);
-            if (!frame.ok || frame.n != size.n) { o.ok = false; return; }
+            put_payload(frame, part, layers);
+            if (!frame.ok || frame.n != size.n) {
+                o.read_failed = frame.read_failed;
+                o.read_error = std::move(frame.read_error);
+                o.ok = false;
+                return;
+            }
         }
         o.count(size.n);
         o.u64(hash.digest());
@@ -1342,13 +1363,17 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         error = "session file: invalid draft history";
         return false;
     }
+    if (opt.split_kv && !valid_sources(image, *opt.split_kv)) {
+        error = "session file: invalid split K/V sources";
+        return false;
+    }
     if (split && (sources || !valid_arches(id, 1 + image.stage_images.size()) || !stages_agree(image))) {
         error = "session file: incomplete or inconsistent stages";
         return false;
     }
     if (sources && !image.kv.empty()) { error = "session file: K/V given both in the image and as sources"; return false; }
     Out sizing;
-    if (split) put_stages(sizing, image);
+    if (split) put_stages(sizing, image, opt.split_kv);
     else put_payload(sizing, image, sources);
     if (sizing.overflow || sizing.n > UINT64_MAX - kHeader - kTrailer ||
         sizing.n + kHeader + kTrailer > (uint64_t) std::numeric_limits<size_t>::max()) {
@@ -1380,6 +1405,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     if (opt.progress) f.progress.emplace(opt.progress);
     f.phase = opt.phase;
+    f.cancelled = opt.cancelled;
     f.expected = total;
     if (f.progress) (*f.progress)(0, total);   // the temporary file exists: the transfer starts
     const std::function<int(const char*)>* fault = opt.fault ? &opt.fault : nullptr;
@@ -1392,14 +1418,18 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     Out out;
     out.f = &f;
     out.hash = &hash;
-    if (ok && split) put_stages(out, image, &id);
+    if (ok && split) put_stages(out, image, opt.split_kv, &id);
     else if (ok) put_payload(out, image, sources);
     ok = ok && out.ok && out.n == payload;
     if (ok) {
         const uint64_t ph = hash.digest();
         ok = f.write(&ph, 8) && f.write(kEnd, 8);
     }
-    ok = f.finish(opt.durable) && ok;
+    if (ok && (!opt.cancelled || !opt.cancelled())) ok = f.finish(opt.durable);
+    else {
+        raw.close();
+        if (ok) { error = "session file: write cancelled"; return false; }
+    }
     std::string why;
     if (!ok) {
         why = out.read_failed ? "K/V source read" + (out.read_error.empty() ? std::string() : ": " + out.read_error)
@@ -1407,6 +1437,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         st.error = out.read_failed ? SessionError::io : f.kind();
     } else {
         if (opt.phase) opt.phase("publish", total);
+        if (opt.cancelled && opt.cancelled()) { error = "session file: write cancelled"; return false; }
         if (pub.publish(why, opt.durable, opt.new_entry, st, fault)) {
             st.error = SessionError::none;
             bytes = (size_t) total;
@@ -1463,6 +1494,18 @@ uint64_t session_save_peak_bytes(const ConversationCheckpoint* deepest, const Se
     return n;
 }
 
+uint64_t session_split_save_peak_bytes(SessionSaveLive plan, uint64_t tokens, uint64_t images,
+                                       const std::vector<ConversationCheckpoint>& checkpoints, uint64_t history) {
+    for (const auto& c : checkpoints) {
+        tokens = sat_add(tokens, c.ids.size());
+        images = sat_add(images, c.imgs.size());
+    }
+    plan.tokens = sat_mul(2, tokens);
+    plan.images = sat_mul(2, images);
+    plan.state_bytes = sat_add(plan.state_bytes, history);
+    return session_save_peak_bytes(nullptr, plan);
+}
+
 bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, const SessionSaveLive& live,
                               const std::function<bool(uint64_t need_bytes, std::string& why)>& admit,
                               std::vector<ConversationCheckpoint>& out, std::string& why) {
@@ -1514,10 +1557,38 @@ bool session_split_identity(SessionFileIdentity& id, SessionConfig config,
     return true;
 }
 
-uint64_t session_file_size(const SavedConversation& image) {
+void SessionKvSource::reuse_prefix(const ConversationKv& retained, int64_t unchanged, int64_t index_block) {
+    if (unchanged <= 0 || unchanged > cells || unchanged > retained.cells ||
+        retained.pending || page_size <= 0 || index_block <= 0 || !read) return;
+    const auto whole = size_t(unchanged / page_size * page_size);
+    const auto rows = size_t(unchanged / index_block);
+    if (!whole && !rows) return;
+    const std::array<const ConversationBuffer*, 5> buffers{
+        &retained.k, &retained.v, &retained.k_scale, &retained.v_scale, &retained.pooled};
+    std::array<size_t, 5> keep{};
+    for (size_t i = 0; i < keep.size(); ++i) {
+        const auto count = i == 4 ? pooled_rows : cells;
+        const auto take = i == 4 ? rows : whole;
+        if (!sizes[i] || count <= 0 || take > size_t(count) || sizes[i] % count) continue;
+        const size_t bytes = (sizes[i] / count) * take;
+        if (bytes <= buffers[i]->size()) keep[i] = bytes;
+    }
+    read = [buffers, keep, tail = std::move(read)](size_t part, size_t off, void* dst, size_t n) {
+        if (part < keep.size() && off < keep[part]) {
+            const size_t cached = std::min(n, keep[part] - off);
+            if (!buffers[part]->read(dst, off, cached)) return false;
+            if (cached == n) return true;
+            return tail(part, off + cached, static_cast<uint8_t*>(dst) + cached, n - cached);
+        }
+        return tail(part, off, dst, n);
+    };
+}
+
+uint64_t session_file_size(const SavedConversation& image, const SessionWriteOptions& options) {
+    if (options.split_kv && !valid_sources(image, *options.split_kv)) return UINT64_MAX;
     Out out;
     if (image.stage_images.empty()) put_payload(out, image);
-    else put_stages(out, image);
+    else put_stages(out, image, options.split_kv);
     return out.overflow ? UINT64_MAX : sat_add(out.n, kHeader + kTrailer);
 }
 

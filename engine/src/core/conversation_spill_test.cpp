@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <thread>
 #include <cstdlib>
@@ -215,6 +216,82 @@ int main() {
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
     layouts(root / "layout-test");
+    {
+        // No resident K/V. Size, reserve and publish from borrowed stage
+        // sources; reject a failed second stage without losing accounting.
+        const SessionFileIdentity id{11, 25, 22, {"sm_86", "sm_86"}};
+        SavedConversation meta;
+        meta.geometry[1] = 2;
+        meta.layer_hi = 1;
+        meta.live.ids = {5, 6};
+        auto part = meta;
+        part.layer_lo = 1;
+        part.layer_hi = 2;
+        meta.stage_images.push_back(std::move(part));
+        SessionStageSources src(2);
+        bool fail = false, cancelled = false;
+        size_t reads = 0;
+        for (size_t i = 0; i < 2; ++i) {
+            auto& kv = src[i].emplace_back();
+            kv.sizes[0] = (1u << 20) + 33;
+            kv.error = [&, i] { return i && fail ? std::string("device copy failed") : std::string(); };
+            kv.read = [&, i](size_t, size_t, void* dst, size_t count) {
+                ++reads;
+                if (i && fail) return false;
+                std::memset(dst, int(11 + i), count);
+                return true;
+            };
+        }
+        SessionWriteOptions opts;
+        opts.split_kv = &src;
+        opts.cancelled = [&] { return cancelled; };
+        const auto bytes = session_file_size(meta, opts);
+        ConversationSpill store;
+        std::string error;
+        const auto location = root / "streamed";
+        check(store.open(location, bytes - 1, error, nullptr, &id) &&
+              !store.put(meta, id, error, nullptr, opts) && !reads && !store.budget().reserved,
+              "streamed payload over quota rejected before any source read");
+        store.close();
+        check(store.open(location, bytes * 2, error, nullptr, &id), "streamed store opens");
+        auto rollback = [&] {
+            if (store.put(meta, id, error, nullptr, opts) || store.size() || store.bytes() || store.budget().reserved)
+                return false;
+            for (const auto& item : fs::directory_iterator(store.dir()))
+                if (item.path().filename() != ".lock") return false;
+            return true;
+        };
+        fail = true;
+        check(rollback() && reads == 2, "source failure rolls back streamed reservation and tmp file");
+        check(!ConversationStateProvider::sources_ok(src, error) && error == "device copy failed",
+              "device error reaches the park caller");
+        fail = false;
+        opts.fault = [](const char* step) { return std::string(step) == "write" ? ENOSPC : 0; };
+        check(rollback() && ConversationStateProvider::sources_ok(src, error), "ENOSPC is not a device failure");
+        opts.fault = {};
+        opts.phase = [&](const char* phase, uint64_t) { if (std::string(phase) == "publish") cancelled = true; };
+        check(rollback() && cancelled, "cancellation before rename rolls back the streamed entry");
+        opts.phase = {};
+        cancelled = false;
+        uint64_t serial = 0;
+        check(store.put(meta, id, error, &serial, opts) && store.bytes() > bytes && !store.budget().reserved,
+              "streamed payload and metadata are charged");
+        store.close();
+        size_t adopted = 0;
+        check(store.open(location, bytes * 2, error, nullptr, &id, &adopted) && adopted == 1, "adopt streamed entry");
+        SessionReadLimits limits;
+        limits.stage_limits.resize(1);
+        limits.geometry = limits.stage_limits[0].geometry = meta.geometry;
+        limits.layer_range = std::make_pair(0, 1);
+        limits.stage_limits[0].layer_range = std::make_pair(1, 2);
+        SavedConversation back;
+        const bool restored = store.take_serial(serial, id, limits, back, error);
+        if (!restored) std::fprintf(stderr, "streamed restart: %s\n", error.c_str());
+        check(restored && back.stage_images.size() == 1 &&
+              back.kv.size() == 1 && back.stage_images[0].kv.size() == 1 &&
+              back.kv[0].k.size() == src[0][0].sizes[0] && back.stage_images[0].kv[0].k.size() == src[1][0].sizes[0],
+              "native restart reader restores streamed payloads");
+    }
     {   // restart sizing through spill_start (the start generate.cpp runs): a persistent tier's own files lower the disk's
         // free space; its next start counts them back, so a tier that filled the disk to its floor keeps every entry, and
         // the 64 MiB minimum is judged with them.  Simulated disk: free space is what the tier's files leave of `disk`.

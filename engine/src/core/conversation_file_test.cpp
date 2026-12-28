@@ -1,6 +1,7 @@
 // CPU-only tests for the on-disk session format (include/strata/core/conversation_file.hpp).
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_file.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/session_save_reclaim.hpp"
 
 #include <array>
@@ -36,6 +37,22 @@ void set_env(const char* name, const char* value) {
     if (value) setenv(name, value, 1); else unsetenv(name);
 #endif
 }
+std::vector<SessionKvSource> layer_sources(const SavedConversation& original) {
+    std::vector<SessionKvSource> sources;
+    for (const auto& k : original.kv) {
+        SessionKvSource s;
+        s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim;
+        s.page_size = k.page_size; s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
+        const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts[i]->size();
+        s.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
+            return parts[part]->read(dst, offset, n);
+        };
+        sources.push_back(std::move(s));
+    }
+    return sources;
+}
+
 int checks = 0;
 void check(bool ok, const char* label) {
     ++checks;
@@ -306,6 +323,118 @@ int main() {
         check(session_file_read(p.string(), id, out, rd, error, l) && rd == n && same(a, out) &&
               out.stage_images.size() == 1 && same(a.stage_images[0], out.stage_images[0]), "both stages round trip");
         check(rejects(p, id, "version") && rejects(good, id, "version", l), "no silent layout fallback");
+        {
+            // Seven unchanged tokens: only the first page (4) and three completed
+            // index rows (2 tokens each) can come from the retained host copy.
+            ConversationKv old;
+            old.cells = 8;
+            old.k.resize(16, 21);
+            old.pooled.resize(10, 31);
+            SessionKvSource layer;
+            layer.cells = 12; layer.page_size = 4; layer.pooled_rows = 7;
+            layer.sizes = {24, 0, 0, 0, 14};
+            size_t transferred = 0;
+            layer.read = [&](size_t part, size_t off, void* dst, size_t n) {
+                if ((part == 0 && off < 8) || (part == 4 && off < 6)) return false;
+                std::memset(dst, 41, n);
+                transferred += n;
+                return true;
+            };
+            layer.reuse_prefix(old, 7, 2);
+            std::array<uint8_t, 4> buf{};
+            check(layer.read(0, 2, buf.data(), 4) && buf[3] == 21 && transferred == 0,
+                  "retained page needs no source transfer");
+            check(layer.read(0, 6, buf.data(), 4) && buf == std::array<uint8_t, 4>{21, 21, 41, 41} &&
+                  transferred == 2, "read through a retained page boundary");
+            check(layer.read(4, 5, buf.data(), 4) && buf == std::array<uint8_t, 4>{31, 41, 41, 41} &&
+                  transferred == 5, "read the moving index row from the live source");
+        }
+        {
+            SavedConversation meta = a;
+            meta.kv.clear();
+            meta.stage_images[0].kv.clear();
+            SessionStageSources sources{layer_sources(a), layer_sources(a.stage_images[0])};
+            SessionWriteOptions opts;
+            opts.split_kv = &sources;
+            const auto path = dir / "split-stream.bin";
+            size_t bytes = 0;
+            check(session_file_write(path.string(), meta, id, bytes, error, opts) &&
+                  bytes == raw.size() && slurp(path) == raw, "streamed split matches captured v2 byte for byte");
+            check(session_file_size(meta, opts) == bytes && session_file_size(meta) < bytes, "count external K/V before reservation");
+            check(!session_file_write(path.string(), a, id, bytes, error, opts), "reject K/V supplied twice");
+            {
+                auto interrupted = sources;
+                size_t reads = 0;
+                interrupted[0][0].sizes[0] = 33u << 20;
+                interrupted[0][0].read = [&](size_t, size_t, void* dst, size_t n) {
+                    ++reads;
+                    std::memset(dst, 1, n);
+                    return true;
+                };
+                SessionWriteOptions stop;
+                stop.split_kv = &interrupted;
+                stop.cancelled = [&] { return reads != 0; };
+                check(!session_file_write(path.string(), meta, id, bytes, error, stop) &&
+                      reads == 1 && slurp(path) == raw && no_temp(dir),
+                      "cancel between blocks without further reads or partial publication");
+            }
+            sources[1][0].read = [](size_t, size_t, void*, size_t) { return false; };
+            sources[1][0].error = [] { return std::string("second stage copy failed"); };
+            check(!session_file_write(path.string(), meta, id, bytes, error, opts) &&
+                  error.find("second stage copy failed") != std::string::npos && slurp(path) == raw,
+                  "second stage error preserves previous publication");
+            sources.pop_back();
+            check(session_file_size(meta, opts) == UINT64_MAX &&
+                  !session_file_write(path.string(), meta, id, bytes, error, opts), "reject missing source list before reservation");
+        }
+#if defined(__linux__) && !defined(__SANITIZE_ADDRESS__) && !defined(STRATA_NO_RLIMIT_TEST)
+        {
+            // The source synthesizes >64 MiB. The child has room for one file
+            // block, not even one stage. Restore with the unchanged reader in the parent.
+            const auto path = (dir / "limited-split.bin").string();
+            constexpr size_t span = (32u << 20) + 17;
+            const pid_t pid = ::fork();
+            if (!pid) {
+                long pages = 0;
+                std::ifstream("/proc/self/statm") >> pages;
+                struct rlimit rl {};
+                rl.rlim_cur = rl.rlim_max = rlim_t(pages) * ::sysconf(_SC_PAGESIZE) + (24u << 20);
+                if (pages <= 0 || ::setrlimit(RLIMIT_AS, &rl)) ::_exit(10);
+                try { std::vector<uint8_t> whole(2 * span); ::_exit(11); }
+                catch (const std::bad_alloc&) {}
+                a.kv.clear();
+                a.stage_images[0].kv.clear();
+                SessionStageSources sources(2);
+                size_t seen[2]{};
+                for (size_t i = 0; i < 2; ++i) {
+                    auto& k = sources[i].emplace_back();
+                    k.sizes[0] = span;
+                    k.read = [&, i](size_t part, size_t off, void* dst, size_t count) {
+                        if (part || off != seen[i] || count > (16u << 20) || count > span - off) return false;
+                        std::memset(dst, int(37 + i), count);
+                        seen[i] += count;
+                        return true;
+                    };
+                }
+                SessionWriteOptions opts;
+                opts.split_kv = &sources;
+                if (!session_file_write(path, a, id, n, error, opts)) ::_exit(12);
+                ::_exit(seen[0] == span && seen[1] == span ? 0 : 13);
+            }
+            int status = 0;
+            check(pid > 0 && ::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                  "stream two stages under a 24 MiB additional address-space limit");
+            SavedConversation recovered;
+            check(session_file_read(path, id, recovered, rd, error, l) && recovered.stage_images.size() == 1,
+                  "read low-memory capture");
+            for (size_t i = 0; i < 2; ++i) {
+                const auto& layers = i ? recovered.stage_images[0].kv : recovered.kv;
+                uint8_t last = 0;
+                check(layers.size() == 1 && layers[0].k.size() == span &&
+                      layers[0].k.read(&last, span - 1, 1) && last == 37 + i, "stage tail survives low-memory capture");
+            }
+        }
+#endif
         auto drafting = l;
         drafting.draft_width = 64;
         check(rejects(p, id, "missing draft history", drafting), "drafting rejects plain split images");
@@ -365,6 +494,24 @@ int main() {
         check(session_file_read(p.string(), id, out, rd, error, l) && rd == n &&
               out.draft_history.positions == d.positions && out.draft_history.codes == d.codes &&
               out.draft_history.scales == d.scales, "sparse draft history restored exactly");
+        {
+            auto meta = a;
+            meta.kv.clear();
+            meta.stage_images[0].kv.clear();
+            SessionStageSources sources{layer_sources(a), layer_sources(a.stage_images[0])};
+            SessionWriteOptions opts;
+            opts.split_kv = &sources;
+            const auto streamed = dir / "split-draft.bin";
+            check(session_file_write(streamed.string(), meta, id, rd, error, opts) &&
+                  slurp(streamed) == slurp(p), "streamed split preserves sparse draft history");
+#ifdef STRATA_WITH_LOOP
+            meta.loop_key = meta.stage_images[0].loop_key = 42;
+            check(session_file_write(streamed.string(), meta, id, rd, error, opts) &&
+                  session_file_read(streamed.string(), id, out, rd, error, l) && out.loop_key == 42 &&
+                  out.stage_images.size() == 1 && out.stage_images[0].loop_key == 42,
+                  "streamed split preserves both Loop keys");
+#endif
+        }
         raw = slurp(p);
         raw.at(n-17) ^= 1;
         spit(p, raw);
@@ -538,18 +685,7 @@ int main() {
     {
         SavedConversation meta = original;
         meta.kv.clear();
-        std::vector<SessionKvSource> sources;
-        for (const auto& k : original.kv) {
-            SessionKvSource s;
-            s.format = k.format; s.cells = k.cells; s.heads = k.heads; s.head_dim = k.head_dim;
-            s.page_size = k.page_size; s.pooled_rows = k.pooled_rows; s.idx_dim = k.idx_dim;
-            const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-            for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts[i]->size();
-            s.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
-                return parts[part]->read(dst, offset, n);
-            };
-            sources.push_back(std::move(s));
-        }
+        auto sources = layer_sources(original);
         const fs::path p = dir / "streamed.bin";
         check(session_file_write(p.string(), meta, sources, id, written, error), "streamed write succeeds");
         check(slurp(p) == image, "streamed write equals the captured-image write");
@@ -937,6 +1073,22 @@ int main() {
         SessionSaveLive huge = live;
         huge.state_bytes = UINT64_MAX;
         check(session_save_peak_bytes(&chain[1], huge) == UINT64_MAX, "save: the peak saturates");
+        const auto peak = session_split_save_peak_bytes(live, 1000, 1, chain, 8192);
+        SessionSaveLive budget = live;
+        budget.state_bytes += 8192;
+        for (const auto& c : chain) { budget.tokens += c.ids.size(); budget.images += c.imgs.size(); }
+        budget.tokens *= 2;
+        budget.images *= 2;
+        check(peak == session_save_peak_bytes(nullptr, budget) &&
+              session_split_save_peak_bytes(live, UINT64_MAX, 1, chain, 8192) == UINT64_MAX &&
+              session_split_save_peak_bytes(huge, 1000, 1, chain, 8192) == UINT64_MAX,
+              "split save: charge the root index twice, draft once, saturate counts");
+        constexpr uint64_t floor = 32u << 20;
+        check(conversation_memory_admit(peak + floor, peak, floor) &&
+              !conversation_memory_admit(peak + floor - 1, peak, floor) &&
+              !conversation_memory_admit(peak + floor, 64u << 20, floor) &&
+              !conversation_memory_admit(std::nullopt, peak, floor),
+              "split save: bounded capture fits exactly where full K/V cannot; preserve the memory floor");
         std::vector<ConversationCheckpoint> out(1);
         std::string why;
         uint64_t asked = 0;
