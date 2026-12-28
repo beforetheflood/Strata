@@ -18988,8 +18988,9 @@ int main(int argc, char** argv) {
         };
         std::optional<strata::core::BackgroundWriter<strata::core::SavedConversation>> spill_writer;
         if (spill.enabled()) {
-            spill_writer.emplace([&](const strata::core::SavedConversation& s) { return spill_write(s, "evicted from RAM, written in the background"); },
-                                 [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
+            spill_writer.emplace([&](const strata::core::SavedConversation& s) {
+                return spill_write(s, split_spill ? "written in the background" : "evicted from RAM, written in the background");
+            }, [] { strata::core::spill_detail::lower_thread_priority(); });   // (it gives way to the serve loop)
             conversations.set_evict_sink([&](strata::core::SavedConversation&& v) {
                 if (spill_held(v)) return;   // the idle writer put this very conversation on the SSD tier already
                 if (spill_ready(v, "evicted from RAM")) {
@@ -19143,7 +19144,7 @@ int main(int argc, char** argv) {
             });
         };
         pool_topup();   // the first request's checkpoints find the pool full
-        auto park_source = [&](const ParkSource& src, size_t held) -> bool {
+        auto park_source = [&](const ParkSource& src, size_t held, bool disk_restore = false) -> bool {
             // #2049: parking copies the outgoing conversation's running checkpoints and K/V into host memory, which
             // is a silent stretch of the "request" stage; when the OS has paged that memory out it takes minutes.
             // Named, so a stall report says "parking"; its copies beat (conversation_copy.hpp), so the watchdog
@@ -19344,6 +19345,7 @@ int main(int argc, char** argv) {
                 // make_room may just have handed the last RAM entry to the background writer.
                 // Reclaim it before deciding whether there is enough memory to take a snapshot.
                 if (!fits && n_st && spill_writer) {
+                    const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
                     spill_writer->wait_idle();
                     spill_reclaim();
                     strata::core::release_free_heap();
@@ -19477,8 +19479,32 @@ int main(int argc, char** argv) {
                 }
 #endif
                 if (direct_to_disk) {
-                    if (!spill_put(image, "snapshot exceeds L1 admission"))
-                        std::fprintf(stderr, "strata tier: direct_skip tokens=%zu bytes=%zu\n", src.ids.size(), image.bytes());
+                    const char* reason = "snapshot exceeds L1 admission";
+                    if (spill_ready(image, reason)) {
+                        // A disk restore can leave too little L1 for the outgoing split.
+                        // Both images are already resident. Allow just the write buffer
+                        // and the index copies above the floor; never queue a direct spill.
+                        if (disk_restore && spill_writer) {
+                            spill_reclaim();
+                            strata::core::SessionSaveLive scratch{0, image.live.ids.size(), image.live.imgs.size()};
+                            for (const auto& c : image.checkpoints) {
+                                scratch.tokens += c.ids.size();
+                                scratch.images += c.imgs.size();
+                            }
+                            // The in-memory index coexists with its serialized
+                            // sidecar, or with the entry returned by find().
+                            scratch.tokens *= 2;
+                            scratch.images *= 2;
+                            const auto need = strata::core::session_save_peak_bytes(nullptr, scratch);
+                            if (strata::core::conversation_memory_admit(strata::core::available_host_bytes(), need, floor) &&
+                                spill_writer->try_start(std::move(image))) {
+                                std::fprintf(stderr, "strata tier: direct_background tokens=%zu\n", src.ids.size());
+                                return true;
+                            }
+                        }
+                        if (spill_write(image, reason, /*foreground=*/true)) return true;
+                    }
+                    std::fprintf(stderr, "strata tier: direct_skip tokens=%zu bytes=%zu\n", src.ids.size(), image.bytes());
                     return true;
                 }
                 auto mem_after = strata::core::sample_host_memory();
@@ -19548,7 +19574,7 @@ int main(int argc, char** argv) {
             direct_slot = b;
             return true;
         };
-        auto park_current_body = [&](size_t held) -> bool {
+        auto park_current_body = [&](size_t held, bool disk_restore) -> bool {
             if (batch_direct_slot) return true;   // slot sessions are parked via park_slot(direct_slot) before overwrite
             if (!conversations.enabled() || !live_ok || live.empty()) return true;
             const size_t n_st = stages.size();
@@ -19563,12 +19589,12 @@ int main(int argc, char** argv) {
             if (use_df2) src.history = &df2;
 #endif
             for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
-            return park_source(src, held);
+            return park_source(src, held, disk_restore);
         };
         // #752: the whole park (the checkpoint split included) is under one try, so a host OOM skips parking instead of
         // ending the server
-        auto park_current = [&](size_t held) -> bool {
-            try { return park_current_body(held); }
+        auto park_current = [&](size_t held, bool disk_restore = false) -> bool {
+            try { return park_current_body(held, disk_restore); }
             catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "strata serve: conversation cache: allocation failed; skip parking\n");
                 return true;
@@ -28460,10 +28486,22 @@ int main(int argc, char** argv) {
                         strata::core::SessionReadLimits limits;
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
-                        limits.admit = [floor, &o](uint64_t need, std::string& w) {
-                            const auto mem = strata::core::sample_host_memory();
-                            if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
-                                                                        need, floor)) return true;
+                        limits.admit = [&, floor](uint64_t need, std::string& w) {
+                            auto mem = strata::core::sample_host_memory();
+                            auto fits = [&] { return mem && strata::core::conversation_memory_admit(mem->available, need, floor); };
+                            if (fits()) return true;
+                            // A previous split restore may still have its outgoing image
+                            // in flight. Reclaim it before refusing this read for lack of RAM.
+                            if (split_spill && spill_writer) {
+                                const SpillWaitScope wait_scope(spill_wait_active, spill_flush_bytes);
+                                spill_writer->wait_idle();
+                                if (spill_reclaim()) {
+                                    pools_budget.shrink((size_t) -1);
+                                    strata::core::release_free_heap();
+                                    mem = strata::core::sample_host_memory();
+                                    if (fits()) return true;
+                                }
+                            }
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
@@ -28904,7 +28942,7 @@ int main(int argc, char** argv) {
                     }
                 }
             } else if ((!from_live || incoming || slot_source >= 0) && !keep_branch && !reply_replaced && park_worth &&
-                       !swapped_parked && !park_current(incoming ? incoming->bytes() : 0)) {
+                       !swapped_parked && !park_current(incoming ? incoming->bytes() : 0, incoming && disk_serial)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
             }
