@@ -57,6 +57,11 @@ g++ -O3 -std=c++17 -fPIC -pthread $INC -c "$REPO_ROOT/engine/src/hy4flash/run/hy
 g++ -O3 -std=c++17 -fPIC -pthread $INC -c "$REPO_ROOT/engine/src/hy4flash/run/hy4_cpu_k512.cpp" -o "$OBJ_DIR/hy4_cpu_k512.o"
 
 HOST_OBJS="$OBJ_DIR/strata_reader.o $OBJ_DIR/sk_codecs.o $OBJ_DIR/hy4_engram_reader.o $OBJ_DIR/hy4_engram.o $OBJ_DIR/hy4_cpu_experts.o $OBJ_DIR/hy4_cpu_k512.o"
+for src in "$REPO_ROOT/engine/src/hy4flash/run/hy4_snapshot.cpp" "$REPO_ROOT/engine/src/core/conversation_file.cpp" "$REPO_ROOT/engine/src/core/conversation_memory.cpp"; do
+    obj="$OBJ_DIR/$(basename "$src" .cpp).o"
+    g++ -O3 -std=c++20 -fPIC -pthread $INC -c "$src" -o "$obj"
+    HOST_OBJS="$HOST_OBJS $obj"
+done
 LIBS="${ZSTD_LIBS:--L/usr/lib/x86_64-linux-gnu -l:libzstd.so.1} -lpthread -lm"
 
 echo "== Building strata-hy4-sycl ($ARCH_MODE, onemkl=$([ -n "$MKL_FLAGS" ] && echo 1 || echo 0)) =="

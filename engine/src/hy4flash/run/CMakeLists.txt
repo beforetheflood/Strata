@@ -36,6 +36,7 @@ endif()
 set(hy4_cuda_sources hy4_main.hip.cpp mla_attn.hip.cpp)
 set_source_files_properties(${hy4_cuda_sources} PROPERTIES LANGUAGE CUDA)
 add_executable(strata-hy4 ${hy4_cuda_sources} hy4_engram.cpp hy4_cpu_experts.cpp hy4_cpu_k512.cpp
+  hy4_snapshot.cpp "${engine_root}/src/core/conversation_file.cpp" "${engine_root}/src/core/conversation_memory.cpp"
   "${engine_root}/src/artifact/strata_reader.cpp" "${engine_root}/src/quant/sk_codecs.cpp")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)

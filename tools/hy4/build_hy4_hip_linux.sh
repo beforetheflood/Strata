@@ -29,6 +29,11 @@ for c in "$E/src/artifact/strata_reader.cpp" "$E/src/quant/sk_codecs.cpp" "$RUN/
   objs+=("$o")
 done
 wait
+for c in "$RUN/hy4_snapshot.cpp" "$E/src/core/conversation_file.cpp" "$E/src/core/conversation_memory.cpp"; do
+  o="$OUT/obj/$(basename "$c" .cpp).o"
+  "$CXX" -std=c++20 -O3 -pthread $INC -c "$c" -o "$o"
+  objs+=("$o")
+done
 for c in "$RUN/mla_attn.hip.cpp" "$RUN/hy4_main.hip.cpp"; do
   o="$OUT/obj/$(basename "$c" .cpp).o"
   "$CXX" -x hip $OFFLOAD --rocm-path="$ROCM" -std=c++17 -O3 -Wno-unused-result -Wno-unused-value -Wno-deprecated-declarations $INC -c "$c" -o "$o" &

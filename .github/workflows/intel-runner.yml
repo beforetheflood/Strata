@@ -100,6 +100,15 @@ jobs:
             wait
             local HOBJS="$OUT/obj/strata_reader.o $OUT/obj/sk_codecs.o $OUT/obj/hy4_engram_reader.o $OUT/obj/hy4_engram.o $OUT/obj/hy4_cpu_experts.o"
             if [ -f "$K512" ]; then HOBJS="$HOBJS $OUT/obj/hy4_cpu_k512.o"; fi
+            # The v0.2.19 comparison tree predates the snapshot host sources.
+            if [ -f "$SRC/engine/src/hy4flash/run/hy4_snapshot.cpp" ]; then
+              local src obj
+              for src in "$SRC/engine/src/hy4flash/run/hy4_snapshot.cpp" "$SRC/engine/src/core/conversation_file.cpp" "$SRC/engine/src/core/conversation_memory.cpp"; do
+                obj="$OUT/obj/$(basename "$src" .cpp).o"
+                g++ -O3 -std=c++20 -fPIC -pthread $INC -c "$src" -o "$obj"
+                HOBJS="$HOBJS $obj"
+              done
+            fi
             icpx -O3 -std=c++17 -fiopenmp $SYCL_FLAGS $MKL_FLAGS $INC \
               "$SRC/engine/src/hy4flash/sycl/sy_main.cpp" \
               "$SRC/engine/src/hy4flash/sycl/sy_mla.cpp" \
@@ -113,6 +122,7 @@ jobs:
           echo "== Build sy_opt_test (bmg_g31 GPU) =="
           INC_OPT="-I$PWD/engine/include -I$PWD/engine/src/hy4flash/sycl -I$PWD/engine/src/hy4flash/run -I$PWD/engine/third_party/stb -I$PWD/engine/third_party/zstd-dec"
           HOBJS_OPT="$BUILD/opt/obj/strata_reader.o $BUILD/opt/obj/sk_codecs.o $BUILD/opt/obj/hy4_engram_reader.o $BUILD/opt/obj/hy4_engram.o $BUILD/opt/obj/hy4_cpu_experts.o $BUILD/opt/obj/hy4_cpu_k512.o"
+          HOBJS_OPT="$HOBJS_OPT $BUILD/opt/obj/hy4_snapshot.o $BUILD/opt/obj/conversation_file.o $BUILD/opt/obj/conversation_memory.o"
           icpx -O3 -std=c++17 -fiopenmp $SYCL_FLAGS $MKL_FLAGS $INC_OPT \
             "$PWD/engine/src/hy4flash/sycl/sy_opt_test.cpp" \
             "$PWD/engine/src/hy4flash/sycl/sy_mla.cpp" \

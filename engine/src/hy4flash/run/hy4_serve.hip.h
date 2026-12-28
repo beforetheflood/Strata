@@ -8,9 +8,9 @@
 //   stdout, per request:     [RESUME n]  PP <read> <total> <ms> <tok/s> (per prefill chunk)  T <id> (per token)  DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish>
 //   stdin, any time:         STOP (end the running request at the next token / chunk boundary: DONE ... cancel)   QUIT (or EOF: free the GPU and exit)
 //
-// Only protocol lines go to stdout; everything else goes to stderr. v1 keeps no session between requests (each GEN reads its whole prompt) unless --session-reuse 1: then a
-// prompt that extends the tokens whose KV is resident exactly (no rollback) reads only the rest and says RESUME n. Rollback to a shorter common prefix is not attempted (the SWA ring
-// and the IndexPool's pooled groups would need the care the design note describes); that case resets and reads everything.
+// Only protocol lines go to stdout; everything else goes to stderr. --session-reuse 1 resumes exact resident text
+// extensions. --conversation-cache-dir also enables native SWA rewind and disk parking, including picture spans.
+// A disk resume emits RESUME only once the selected ring and sparse prefix have reached the device.
 //
 // Written against Runner's committed API (init, forward_chunk, head, logits, d_argmax, prefetch_engram, eio); no kernel is touched.
 #pragma once
@@ -362,15 +362,23 @@ inline int hy4_serve_main(const ServeOpts& o) {
         if (vision_probe(o.vision, vprobe, verr)) images_ok = true;
         else fprintf(stderr, "[vision] disabled: %s\n", verr.c_str());
     }
+    LineInput in;
     ConvCache cc;
-    if (!o.cc_dir.empty() && !cc.init(r, o.cc_dir, o.cc_gib, o.cc_min, o.model)) fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
+    if (!o.cc_dir.empty()) {
+        std::string runtime = gpu_arch(p);
+        for (int value : {r.Tc, int(r.index_on), int(r.index_topk), int(r.tail_skip), int(use_spec)})
+            runtime += ":" + std::to_string(value);
+        if (!cc.init(r, o.cc_dir, o.cc_gib, o.cc_min,
+                     {o.model, o.no_engram ? "" : o.engram, images_ok ? o.vision : "", o.dfly_override},
+                     runtime, in.stop))
+            fprintf(stderr, "[convcache] off: cannot use %s\n", o.cc_dir.c_str());
+    }
     const bool reuse = o.session_reuse || cc.on;
     bool dirty = false;
     proto("INFO engine=hy4-serve-0 arch=hy4flash backend=hip model=%s layers=%d vocab=%d chunk=%d session_reuse=%d drafter=%s images=%d conversation_cache=%d", base.c_str(), r.c.n_layers, V, r.Tc,
           reuse ? 1 : 0, use_spec ? "dfly2" : "none", images_ok ? 1 : 0, cc.on ? cc.parked() : -1);
     proto("READY %d stop", max_ctx);
 
-    LineInput in;
     in.start();
     std::string line;
     while (in.next(line)) {
@@ -428,7 +436,9 @@ inline int hy4_serve_main(const ServeOpts& o) {
             proto("ERR prefill=1 is not supported");
             continue;
         }
-        // HY4-VISION: encode the pictures now (loads the shard on first use); the runner hooks fill the prompt's image rows. No KV reuse across picture requests.
+        // Build picture identities from the pixels and actual encoder,
+        // not file names or repeated image placeholder IDs.
+        RingStore::Pictures pictures;
         if (has_images) {
             std::string ierr;
             venc.cancel = &in.stop;
@@ -443,6 +453,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
                 continue;
             }
             fprintf(stderr, "[vision] %zu picture(s), %d image rows, encoded in %.2f s%s\n", recs.size(), vctx.n_rows, vctx.t_encode, venc.cpu_mode ? " (CPU)" : "");
+            if (cc.on) {
+                for (size_t i = 0; i < recs.size(); ++i) {
+                    const auto& span = vctx.spans[i];
+                    const auto& rec = recs[i];
+                    pictures.push_back(picture_key(span.start, span.n, rec.h, rec.w, venc.cpu_mode, rec.rgb));
+                }
+            }
             // On <= 12 GB GPUs (or whenever free VRAM < 4 GiB, or CPU fallback), always unload Vision weights immediately after encoding
             // so hot MoE experts and elastic KV keep full VRAM headroom (#6528).
             size_t vf = 0, vt = 0;
@@ -453,8 +470,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         // KV reuse: pure extension, resident rewind (live or prompt-end ring copy), or parked SSD sequence
         int start = 0;
         bool from_ck = false;
-        if (!has_images && reuse && fwd > 0 && (int)tok.size() >= fwd) {
-            const int n = ConvCache::common(tok.data(), fwd, q.ids);
+        if ((!has_images || cc.on) && reuse && fwd > 0 && (int)tok.size() >= fwd) {
+            const int n = RingStore::common(tok.data(), fwd, cc.held, q.ids, pictures);
             if (n == fwd && fwd < T0) start = fwd;
             else if (cc.on && n > 0) {
                 const int s_live = cc.start_for(n, fwd, T0);
@@ -467,16 +484,13 @@ inline int hy4_serve_main(const ServeOpts& o) {
             }
         }
         ConvCache::Pick pk;
-        if (cc.on && !has_images) {
-            pk = cc.best(q.ids);
-            if (pk.ent < 0 || pk.start <= start + 256) pk = ConvCache::Pick();
-        }
+        if (cc.on) pk = cc.best(q.ids, pictures, start + 256);
         const bool same_conv = start > 0 && (cc.ck_pos > 0 ? start >= cc.ck_pos - 64 : fwd - start <= 512);
-        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.ent >= 0 || !same_conv)) {
+        if (cc.on && dirty && fwd >= cc.min_tokens && (pk.start || !same_conv)) {
             cc.park(r, tok, fwd);
             dirty = false;
         }
-        if (pk.ent >= 0) {
+        if (pk.start) {
             std::string cerr;
             if (cc.restore(r, pk, cerr)) {
                 start = pk.start;
@@ -490,7 +504,8 @@ inline int hy4_serve_main(const ServeOpts& o) {
         } else if (from_ck) {
             cc.restore_checkpoint(r);
         }
-        if (start == 0 || pk.ent >= 0) cc.ck_pos = -1;
+        if (start == 0 || pk.start) cc.ck_pos = -1;
+        cc.held = std::move(pictures);
         tok.assign(q.ids.begin(), q.ids.end());
         fwd = 0;
         if (start > 0) proto("RESUME %d", start);
@@ -518,7 +533,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             const double ms = (now_s() - t0) * 1000.0;
             proto("PP %d %d %.0f %.1f", done, T0, ms, (done - start) / std::max(1e-9, ms / 1000.0));
             fwd = done;
-            if (last && !has_images) cc.checkpoint(r, T0);
+            if (last) cc.checkpoint(r, T0);
             if (!last && in.stop.load()) {
                 cancelled = true;
                 break;
@@ -599,7 +614,7 @@ inline int hy4_serve_main(const ServeOpts& o) {
             return 1;
         }
         if (nonfinite) finish = "nonfinite";
-        if (!reuse || has_images) fwd = 0;
+        if (!reuse || (has_images && !cc.on)) fwd = 0;
         r.vis = nullptr;
         const double decode_ms = (now_s() - t1) * 1000.0;
         proto("DONE %d %d %.1f %.1f %s 0 0 %d", made, T0, prompt_ms, decode_ms, finish, start);
