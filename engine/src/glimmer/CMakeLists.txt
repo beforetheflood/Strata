@@ -425,8 +425,14 @@ else()
     glimmer_v70.cu
     glimmer_tiles70.cu
   )
+  set(_glimmer_spill_srcs
+    glimmer_spill.cpp
+    ${_glimmer_engine_root}/src/core/conversation_memory.cpp
+    ${_glimmer_engine_root}/src/core/conversation_file.cpp
+  )
   set(_glimmer_gpu_srcs
     glimmer_engine.cu
+    ${_glimmer_spill_srcs}
     nc_kquant_kernels.cu
     glimmer_vision_cuda.cu
     ${_glimmer_volta_srcs}
@@ -515,6 +521,7 @@ endif()
 if(STRATA_BUILD_TESTS AND NOT STRATA_ENABLE_HIP)
   add_executable(glimmer_unit_tests
     tests/glimmer_unit_tests.cu
+    ${_glimmer_spill_srcs}
     glimmer_vision.cpp
     glimmer_vision_cuda.cu
     nc_kquant_kernels.cu

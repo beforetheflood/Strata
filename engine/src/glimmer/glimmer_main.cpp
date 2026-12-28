@@ -476,8 +476,10 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 double prompt_ms = 0.0;
                 int reused = 0;
                 std::string berr;
+                auto sample = to_sample_options(r.smp);
+                sample.cache_prompt = r.cache_prompt;
                 const bool admitted = engine.batch_admit(
-                    bg.slot, r.ids, r.max_new, to_sample_options(r.smp),
+                    bg.slot, r.ids, r.max_new, sample,
                     first_tok, done, prompt_ms, reused, berr);
                 if (!admitted) {
                     const std::string msg = berr.empty() ? "slot rejected" : berr;
@@ -992,7 +994,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
             if (cache_prefix_ptr != nullptr) {
                 engine.generate_with_prefix_cache(
                     gen_ids, r.max_new, to_sample_options(r.smp),
-                    false, stats, on_delta_cb, gen_pos0, on_prefill_cb,
+                    r.cache_prompt, stats, on_delta_cb, gen_pos0, on_prefill_cb,
                     pen_prompt_ptr, cache_prefix_ptr);
             } else {
                 engine.generate(

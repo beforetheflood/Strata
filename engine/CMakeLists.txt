@@ -246,6 +246,12 @@ if(STRATA_BUILD_CONVERSATION_TESTS)
   target_include_directories(q36_snapshot_test PRIVATE include)
   target_link_libraries(q36_snapshot_test PRIVATE Threads::Threads)
   add_test(NAME q36_snapshot_test COMMAND q36_snapshot_test)
+  add_executable(glimmer_spill_test src/glimmer/tests/glimmer_spill_test.cpp
+    src/glimmer/glimmer_spill.cpp src/core/conversation_memory.cpp src/core/conversation_file.cpp)
+  target_include_directories(glimmer_spill_test PRIVATE include src/glimmer)
+  target_compile_features(glimmer_spill_test PRIVATE cxx_std_20)
+  target_link_libraries(glimmer_spill_test PRIVATE Threads::Threads)
+  add_test(NAME glimmer_spill_test COMMAND glimmer_spill_test)
   # The storage policy must work without linking the native session codec.
   add_executable(snapshot_provider_test src/core/snapshot_provider_test.cpp)
   target_include_directories(snapshot_provider_test PRIVATE include)
