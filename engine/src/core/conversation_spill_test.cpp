@@ -506,7 +506,12 @@ void incremental(const fs::path& root) {
     first = store.entry(0).serial;
     check(!store.put(fork, id, error, nullptr, stop) && only_a(), "stop: another group is needed while writing: refused, the older copy stays");
     store.close();
-    check(store.open(root, 2 * size + (1u << 20), error, nullptr, &id) && store.put(unrelated, id, error) && store.put(b, id, error, &second, stop) &&
+    check(store.open(root, 2 * size + (1u << 20), error, nullptr, &id) && store.size() == 1, "stop: room for two copies");
+    first = store.entry(0).serial;
+    stop.cancelled = [] { return true; };
+    check(!store.put(b, id, error, nullptr, stop) && only_a(), "stop: the time ran out: no new file, the older copy stays");
+    stop.cancelled = {};
+    check(store.put(unrelated, id, error) && store.put(b, id, error, &second, stop) &&
           store.size() == 2 && store.find(first) && verify(second, b), "stop: another conversation goes instead");
     store.clear();
 }
