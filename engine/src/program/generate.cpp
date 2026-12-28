@@ -18830,7 +18830,7 @@ int main(int argc, char** argv) {
         // On the serve thread: require a complete layout and a useful round trip
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         const std::atomic<bool>* split_stop = nullptr;
-        // Layer split, at a graceful stop: when its SSD writes end, also one in flight (steady clock, ns; 0: not stopping)
+        // Layer split, at a graceful stop: when the SSD writes that start from then on end (steady clock, ns; 0: not stopping)
         std::atomic<int64_t> split_write_until{0};
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why, uint64_t streamed_bytes = 0) -> bool {
             if (!spill.enabled() || !StateProvider::can_spill(img, stages.size() + 1, split_spill && use_df2))
@@ -18900,9 +18900,10 @@ int main(int argc, char** argv) {
                 const auto t0 = Clock::now();
                 strata::core::SessionWriteOptions wopts;
                 wopts.split_kv = sources;
-                if (split_spill)   // (at the stop only the time counts: a client's STOP before the QUIT does not end the save)
-                    wopts.cancelled = [&split_write_until, stop = sources ? split_stop : nullptr] {
-                        const int64_t until = split_write_until.load(std::memory_order_acquire);
+                const int64_t until = split_write_until.load(std::memory_order_acquire);
+                wopts.keep_older = until != 0;   // (it may be cut off: what is on the SSD tier of this conversation stays until it is done)
+                if (sources || until)   // (at the stop only the time counts: a client's STOP before the QUIT does not end the save)
+                    wopts.cancelled = [until, stop = split_stop] {
                         return until ? Clock::now().time_since_epoch() >= std::chrono::nanoseconds(until) : stop && stop->load();
                     };
                 wopts.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;   // every write, not only the start's cap

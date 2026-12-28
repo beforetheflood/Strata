@@ -157,6 +157,7 @@ struct SessionWriteOptions {
     const SessionStageSources* split_kv = nullptr;
     std::function<bool()> cancelled;  // checked between blocks and before publication
     SnapshotPageWriter* page_writer = nullptr;  // only the automatic SSD tier
+    bool keep_older = false;  // the SSD tier: refuse this write rather than evict the entry that holds most of this conversation
     bool new_entry = false;  // spill never replaces a name; manual SAVE still does
 };
 

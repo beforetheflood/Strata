@@ -375,6 +375,7 @@ public:
         size_t readers = 0;
         bool exact_boundaries = Provider::format_id != 0;
         bool peer = false;  // read-only, never charged here
+        uint64_t keep = 0, older = 0;  // while it is written: put()'s `keep`, and the entry `keep_older` is about
         // Logical bytes always describe the full provider stream; each
         // referenced group is charged once for all the entries that own it.
         std::shared_ptr<const SnapshotPages> pages;
@@ -680,6 +681,8 @@ public:
                 it = pending_unlinks_.erase(it);
             }
             e.serial = next_serial_;
+            e.keep = keep;
+            if constexpr (requires { options.keep_older; }) if (options.keep_older) e.older = older_locked(e);
             e.file = f;
             e.bytes = payload;
             e.index_bytes = index_bytes;
@@ -696,7 +699,7 @@ public:
                     release_pages_locked(e, true);
                     return false;
                 }
-                if (!reserve_locked(e, need, &error, limit, keep, kind)) {
+                if (!reserve_locked(e, need, &error, limit, kind)) {
                     release_pages_locked(e, true);
                     return false;
                 }
@@ -1064,8 +1067,21 @@ private:
         }
         return true;
     }
+    /// The entry that holds most of `e`'s conversation: the longest common start, at least three quarters of that entry (as for a
+    /// rewritten tail).  Wider than superseded_by, which on a layer split needs a checkpoint at the entry's end.  0: none.
+    uint64_t older_locked(const Entry& e) const {
+        uint64_t serial = 0;
+        size_t most = 0;
+        for (const auto& d : entries_) {
+            const auto &a = d.live.ids, &b = e.live.ids;
+            if (d.peer || !d.compatible || d.cvec != e.cvec || d.loop_key != e.loop_key) continue;
+            const size_t same = size_t(std::mismatch(a.begin(), a.end(), b.begin(), b.end()).first - a.begin());
+            if (same > most && a.size() - same <= a.size() / 4) { most = same; serial = d.serial; }
+        }
+        return serial;
+    }
     bool reserve_locked(const Entry& e, uint64_t bytes, std::string* error = nullptr, uint64_t limit = UINT64_MAX,
-                        uint64_t keep = 0, SessionError* kind = nullptr) {
+                        SessionError* kind = nullptr) {
         // Native paired files may have a soft cap that never blocks a
         // reservation. Check the index names before streaming the payload.
         if (!sidecar && budget_.reserve(bytes, limit)) return true;
@@ -1098,7 +1114,7 @@ private:
             return false;
         }
         while (!budget_.reserve(bytes, limit)) {
-            if (!evict_locked(keep, &e, bytes, limit)) {
+            if (!evict_locked(e.keep, &e, bytes, limit, e.older)) {
                 const bool disk = limit < budget_.cap;
                 if (error) *error = disk ? "not enough disk space (" + std::to_string(bytes >> 20) + " MiB plus the minimum to leave free)"
                                          : "no room in the SSD tier";
@@ -1251,14 +1267,14 @@ private:
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
     bool evict_locked(uint64_t keep = 0, const SnapshotIndex* incoming = nullptr, uint64_t need = 0,
-                      uint64_t limit = UINT64_MAX) {
+                      uint64_t limit = UINT64_MAX, uint64_t older = 0) {
         size_t lru = SIZE_MAX, replaced = SIZE_MAX;
         uint64_t fixed = budget_.used;  // includes files still awaiting unlink
         std::map<PageKey, size_t> removable;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
             const bool replaces = incoming && superseded_by(entry, *incoming);   // (it would go anyway, also when kept)
-            if (entry.peer || entry.readers || (keep && entry.serial == keep && !replaces)) continue;
+            if (entry.peer || entry.readers || (keep && entry.serial == keep && !replaces) || (older && entry.serial == older)) continue;
             fixed -= entry.inline_bytes() + entry.index_bytes;
             if (entry.pages) for (const auto& p : *entry.pages) {
                 if (++removable[p.key()] == refs_.at(p.key())) fixed -= p.bytes;

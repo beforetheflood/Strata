@@ -493,6 +493,22 @@ void incremental(const fs::path& root) {
               "split floor: shared groups count as freed only with their last user");
     }
     store.clear();
+
+    // A save at a stop may be cut off: it never evicts the copy it continues, not even for a group found different while writing.
+    SessionWriteOptions stop;
+    stop.keep_older = true;
+    auto only_a = [&] { return store.size() == 1 && store.find(first) && disk() == store.bytes() && !store.budget().reserved && verify(first, a); };
+    store.close();
+    check(store.open(root, 18u << 20, error, nullptr, &id) && store.put(a, id, error, &first), "stop: a tier for one copy");
+    check(!store.put(b, id, error, nullptr, stop) && only_a(), "stop: no room beside the older copy: not started, it stays");
+    store.close();
+    check(store.open(root, size + (2u << 20), error, nullptr, &id) && store.size() == 1, "stop: room for the new groups only");
+    first = store.entry(0).serial;
+    check(!store.put(fork, id, error, nullptr, stop) && only_a(), "stop: another group is needed while writing: refused, the older copy stays");
+    store.close();
+    check(store.open(root, 2 * size + (1u << 20), error, nullptr, &id) && store.put(unrelated, id, error) && store.put(b, id, error, &second, stop) &&
+          store.size() == 2 && store.find(first) && verify(second, b), "stop: another conversation goes instead");
+    store.clear();
 }
 }  // namespace
 
