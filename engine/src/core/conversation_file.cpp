@@ -1790,7 +1790,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     }
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
-        if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
+        if (!(opt.free_space ? opt.free_space(path, avail) : free_space(path, avail))) { error = "session file: cannot read the free disk space for " + path; return false; }
         if (avail < physical || avail - physical < opt.min_free_bytes) {
             st.error = SessionError::storage;
             error = "session file: not enough disk space (" + std::to_string(physical >> 20) + " MiB plus a reserve of " +

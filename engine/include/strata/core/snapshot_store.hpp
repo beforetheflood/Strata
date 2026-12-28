@@ -91,8 +91,10 @@ inline uint64_t spill_start_cap(uint64_t free_bytes, int64_t flag_mib, uint64_t 
 /// What the tier holds and has promised: `used` (written entries) + `reserved` (writes in flight) never pass `cap`.
 struct SpillBudget {
     uint64_t cap = 0, used = 0, reserved = 0;
-    bool reserve(uint64_t n) {
-        if (n > cap || used + reserved > cap - n) return false;
+    /// `limit`: a lower cap for this reservation (what the disk has room for)
+    bool reserve(uint64_t n, uint64_t limit = UINT64_MAX) {
+        limit = std::min(limit, cap);
+        if (n > limit || used + reserved > limit - n) return false;
         reserved += n;
         return true;
     }
@@ -579,13 +581,20 @@ public:
         const size_t i = index_locked(serial);
         return i == SIZE_MAX ? std::nullopt : std::optional<Entry>(entries_[i]);
     }
+    bool holds(uint64_t serial) const { std::lock_guard<std::mutex> lk(mu_); return index_locked(serial) != SIZE_MAX; }
     std::filesystem::path dir() const { std::lock_guard<std::mutex> lk(mu_); return ns_.dir(); }
 
     /// Writes `image` as an entry (its serial in `*serial_out`).  False (with `error`) when the tier is off, the image is larger
     /// than the tier, or publication failed. The write runs outside the lock under a reservation.
     /// A failed cleanup stays charged until a later write can remove the file.
+    /// `options.min_free_bytes` (where the provider has it): the disk keeps that much free after this write and the ones in
+    /// flight.  Checked before anything is evicted; entries go for it as they do for the cap.  The codec checks once more: the
+    /// disk can fill up in between.
+    /// `*kind`: storage (no disk space) or another file error, which a later try may pass; none when the tier refused it.
+    /// `keep`: the serial of an entry that is never evicted for this write (0: none).
     bool put(const Image& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
-             const Options& options = {}) {
+             const Options& options = {}, SessionError* kind = nullptr, uint64_t keep = 0) {
+        if (kind) *kind = SessionError::none;
         // A streamed source can supply bytes that are absent from the resident image.
         const uint64_t payload = Provider::encoded_bytes(image, options);
         if (payload == UINT64_MAX) { error = "invalid snapshot size or sources"; return false; }
@@ -680,7 +689,14 @@ public:
                 need -= e.reused_bytes();
             }
             try {
-                if (!reserve_locked(e, need, &error)) {
+                uint64_t limit = UINT64_MAX;
+                if (!disk_limit_locked(options, limit)) {
+                    error = "cannot read the free disk space";
+                    if (kind) *kind = SessionError::io;
+                    release_pages_locked(e, true);
+                    return false;
+                }
+                if (!reserve_locked(e, need, &error, limit, keep, kind)) {
                     release_pages_locked(e, true);
                     return false;
                 }
@@ -743,7 +759,11 @@ public:
             rollback_locked(f, need, status, e);
             throw;
         }
-        if (!ok) { rollback_locked(f, need, status, e); return false; }
+        if (!ok) {
+            if (kind) *kind = status.error == SessionError::none ? SessionError::io : status.error;
+            rollback_locked(f, need, status, e);
+            return false;
+        }
         budget_.finish(need, written + index_bytes - e.reused_bytes());
         if (e.pages)
             std::fprintf(stderr, "strata tier: delta serial=%llu page_bytes=%llu reused_bytes=%llu written_bytes=%llu\n",
@@ -1024,10 +1044,31 @@ private:
             ok &= release_page_locked(page, rollback && page.owner == e.serial);
         return ok;
     }
-    bool reserve_locked(const Entry& e, uint64_t bytes, std::string* error = nullptr) {
+    /// The most `used` + `reserved` may reach with `min_free_bytes` still free on the disk (UINT64_MAX: no minimum).  Deleting
+    /// an entry lowers `used` and raises the free space by the same bytes, so it holds for a whole round of evictions.
+    /// False: the free space cannot be read.
+    bool disk_limit_locked(const Options& options, uint64_t& limit) const {
+        if constexpr (requires { options.min_free_bytes; }) {
+            if (!options.min_free_bytes) return true;
+            uint64_t avail = 0;
+            if (options.free_space) {
+                if (!options.free_space(snapshot_utf8(ns_.dir()), avail)) return false;
+            } else {
+                std::error_code ec;
+                const auto space = std::filesystem::space(ns_.dir(), ec);
+                if (ec) return false;
+                avail = space.available;
+            }
+            avail += std::min(budget_.used, UINT64_MAX - avail);
+            limit = avail - std::min<uint64_t>(options.min_free_bytes, avail);
+        }
+        return true;
+    }
+    bool reserve_locked(const Entry& e, uint64_t bytes, std::string* error = nullptr, uint64_t limit = UINT64_MAX,
+                        uint64_t keep = 0, SessionError* kind = nullptr) {
         // Native paired files may have a soft cap that never blocks a
         // reservation. Check the index names before streaming the payload.
-        if (!sidecar && budget_.reserve(bytes)) return true;
+        if (!sidecar && budget_.reserve(bytes, limit)) return true;
         // Don't sacrifice an LRU entry for a publication that is already
         // impossible. This preflight does not replace exclusive creation.
         const auto free_name = [](const std::filesystem::path& p) {
@@ -1056,9 +1097,12 @@ private:
             if (error) *error = "cannot create the conversation file: occupied publication path";
             return false;
         }
-        while (!budget_.reserve(bytes)) {
-            if (!evict_locked(0, &e, bytes)) {
-                if (error) *error = "no room in the SSD tier";
+        while (!budget_.reserve(bytes, limit)) {
+            if (!evict_locked(keep, &e, bytes, limit)) {
+                const bool disk = limit < budget_.cap;
+                if (error) *error = disk ? "not enough disk space (" + std::to_string(bytes >> 20) + " MiB plus the minimum to leave free)"
+                                         : "no room in the SSD tier";
+                if (kind && disk) *kind = SessionError::storage;
                 return false;
             }
         }
@@ -1206,7 +1250,8 @@ private:
         return m;
     }
     static std::filesystem::path meta_path(std::filesystem::path f) { return f.replace_extension(".meta"); }
-    bool evict_locked(uint64_t keep = 0, const SnapshotIndex* incoming = nullptr, uint64_t need = 0) {
+    bool evict_locked(uint64_t keep = 0, const SnapshotIndex* incoming = nullptr, uint64_t need = 0,
+                      uint64_t limit = UINT64_MAX) {
         size_t lru = SIZE_MAX, replaced = SIZE_MAX;
         uint64_t fixed = budget_.used;  // includes files still awaiting unlink
         std::map<PageKey, size_t> removable;
@@ -1221,8 +1266,8 @@ private:
             if (lru == SIZE_MAX || entry.used < entries_[lru].used) lru = i;
         }
         // If even evicting every candidate cannot make room, leave them all intact.
-        if (need > budget_.cap || fixed > budget_.cap - need ||
-            budget_.reserved > budget_.cap - need - fixed) return false;
+        limit = std::min(limit, budget_.cap);
+        if (need > limit || fixed > limit - need || budget_.reserved > limit - need - fixed) return false;
         const size_t victim = replaced == SIZE_MAX ? lru : replaced;
         if (victim == SIZE_MAX) return false;
         const auto bytes = entries_[victim].bytes + entries_[victim].index_bytes;

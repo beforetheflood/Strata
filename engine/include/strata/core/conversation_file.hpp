@@ -151,6 +151,8 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
+    // tests: replaces the free-space query (false: the query failed)
+    std::function<bool(const std::string& path, uint64_t& available)> free_space;
     // Borrowed only during synchronous split capture. One source list per stage, root first.
     const SessionStageSources* split_kv = nullptr;
     std::function<bool()> cancelled;  // checked between blocks and before publication
