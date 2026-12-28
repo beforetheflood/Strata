@@ -433,6 +433,22 @@ public:
     }
     bool is_open() const { return fd_ >= 0; }
     bool direct() const { return direct_; }
+#ifdef __linux__
+    // Restore may have just populated this page. Bypass the cache only for
+    // cold or partially resident donors; the hint never replaces the read.
+    void prefer_cached_page(size_t n) {
+        if (!direct_ || !n || n > SnapshotPage::max_bytes) return;
+        const long step = ::sysconf(_SC_PAGESIZE);
+        if (step < long(kAlign)) return;
+        unsigned char present[SnapshotPage::max_bytes / kAlign];
+        void* addr = ::mmap(nullptr, n, PROT_NONE, MAP_PRIVATE, fd_, 0);
+        if (addr == MAP_FAILED) return;
+        const bool ok = ::mincore(addr, n, present) == 0;
+        ::munmap(addr, n);
+        if (ok && std::all_of(present, present + 1 + (n - 1) / step,
+                              [](unsigned char v) { return v & 1; })) leave_direct();
+    }
+#endif
     bool write_all(const uint8_t* p, size_t n) {
         while (n) {
             const ssize_t w = ::write(fd_, p, n);
@@ -679,8 +695,12 @@ private:
             RawFile old;
             uint64_t size = 0;
             auto* other = buf_.get() + inline_block_ + SnapshotPage::max_bytes;
-            if (old.open_session(dir_ + page.name(), size) && size == page.bytes &&
-                old.read_at(0, other, size_t(size)) && !std::memcmp(data, other, size_t(size))) return true;
+            if (old.open_session(dir_ + page.name(), size) && size == page.bytes) {
+#ifdef __linux__
+                old.prefer_cached_page(size_t(size));
+#endif
+                if (old.read_at(0, other, size_t(size)) && !std::memcmp(data, other, size_t(size))) return true;
+            }
             old.close();
             // An earlier replacement may already have evicted a file. Credit
             // only actual free space, before asking the LRU for another page.
