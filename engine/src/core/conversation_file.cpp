@@ -1,5 +1,6 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/snapshot_publish.hpp"
+#include "strata/platform/aux_cpus.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -1023,12 +1024,15 @@ private:
     void pump() {
         auto& a = *ahead_;
         std::unique_lock<std::mutex> lock(a.mu);
-        for (;;) {
+        for (bool first = true; ; first = false) {
             a.cv.wait(lock, [&] { return a.stop || !a.ready; });
             if (a.stop) return;
             lock.unlock();
-            try { a.size = fetch(a.next); }
-            catch (...) { a.size = 0; a.error = std::current_exception(); }
+            try {
+                // A reader started after the request sweep inherits the host's CPU.
+                if (first) strata::aux_cpus::pin_current_thread();
+                a.size = fetch(a.next);
+            } catch (...) { a.size = 0; a.error = std::current_exception(); }
             lock.lock();
             a.ready = true;
             a.cv.notify_one();
