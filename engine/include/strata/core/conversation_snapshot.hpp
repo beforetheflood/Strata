@@ -22,9 +22,9 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
                                    int64_t upto, bool include_index, size_t& bytes, std::string& error);
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                              int64_t upto, bool include_index, std::string& error);
+                              int64_t upto, bool include_index, std::string& error, const SessionReadStream* stream = nullptr);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
-                             int64_t upto, bool include_index, std::string& error);
+                             int64_t upto, bool include_index, std::string& error, const SessionReadStream* stream = nullptr);
 // conversation_kv_save(from) + conversation_kv_restore(to) without a host image, for two states of the same layout.
 // The copies are complete on return; the residency refresh is queued on the legacy stream like the restore's.
 // `queued`: the copies are only queued on the private copy stream, the refresh is ordered after them on the device,
@@ -44,12 +44,12 @@ bool conversation_kv_restore_prefix(const ConversationKv& image, const QsaState&
 // pass it here to verify the reconstructed row as well as all immutable pooled rows.
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                             int64_t upto, bool include_index, uint64_t& fingerprint, std::string& error,
-                            const uint8_t* restored_dead = nullptr);
+                            const uint8_t* restored_dead = nullptr, const SessionReadStream* stream = nullptr);
 // Test-only synchronized readback of one restored carve, including its recurrent state.
 bool conversation_checkpoint_verify(const ConversationCheckpoint& saved, const SessionState& session,
                                     const ModelGeometry& g, uint64_t& fingerprint, std::string& error);
 bool conversation_stage_verify(const SavedConversation& image, const SessionState& session, const ModelGeometry& g,
-                               const QsaState* draft, uint64_t& fingerprint, std::string& error);
+                               const QsaState* draft, uint64_t& fingerprint, std::string& error, const SessionReadStream* stream = nullptr);
 // Disk save without a host copy: the layer's authoritative K/V as a streamed source (same bytes and metadata as
 // conversation_kv_save).  Caller synchronizes the device first and keeps the state untouched while it is read.
 bool conversation_kv_source(SessionKvSource& source, const QsaState& state, const ModelGeometry& g,
@@ -246,9 +246,9 @@ bool conversation_snapshot_save(SavedConversation& image, const ConversationView
                                 std::vector<ConversationCheckpoint>* storage = nullptr,
                                 std::vector<ConversationCheckpoint>* moved = nullptr);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
-                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
+                                    const ModelGeometry& g, const QsaState* draft, std::string& error, const SessionReadStream* stream = nullptr);
 ConversationRestore conversation_snapshot_restore(const SavedConversation& image, SessionState& session,
-                                                   const ModelGeometry& g, const QsaState* draft, std::string& error);
+                                                   const ModelGeometry& g, const QsaState* draft, std::string& error, const SessionReadStream* stream = nullptr);
 ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation& image, int64_t upto,
                                                           SessionState& session, const ModelGeometry& g,
                                                           const QsaState* draft, std::string& error);

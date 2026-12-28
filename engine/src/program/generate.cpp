@@ -28425,6 +28425,7 @@ int main(int argc, char** argv) {
                     admit_slot >= 0 ? bs[(size_t) admit_slot].req_gen : spill_request};
             };
             strata::core::ConversationSpill::ReadLease disk_read(owner());
+            strata::core::SessionReadStream split_read;  // kept inside the lease, never parked in RAM
             uint64_t restored_serial = 0;
             std::optional<double> restore_copy_ms;
             const auto tier_lookup_start = Clock::now();
@@ -28536,6 +28537,10 @@ int main(int argc, char** argv) {
                     std::string why;
                     try {
                         strata::core::SessionReadLimits limits;
+                        if (!stages.empty()) {
+                            limits.stream = &split_read;
+                            split_read.cancelled = [&] { return stop_req.load(); };
+                        }
                         const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
                         pools_budget.shrink((size_t) -1);
                         limits.admit = [&, floor](uint64_t need, std::string& w) {
@@ -28554,6 +28559,7 @@ int main(int argc, char** argv) {
                                     if (fits()) return true;
                                 }
                             }
+                            if (mem && mem->available > floor) split_read.budget = mem->available - floor;
                             w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
                                 std::to_string((long long) o.conversation_cache_min_free_mib) + " MiB needed, " + ram_note(mem) + ")";
                             return false;
@@ -28645,6 +28651,7 @@ int main(int argc, char** argv) {
                                 disk_serial = sp.serial;
                             } else {
                                 why = "index/payload prefix mismatch";
+                                split_read.close();
                                 disk_read.discard();
                             }
                         } else if (ram_short && spill.persistent()) {
@@ -28687,12 +28694,19 @@ int main(int argc, char** argv) {
             if (!from_ssd && parked.tokens > std::max(resume, slot_tokens) && !borrow)
                 incoming.emplace(conversations.take(parked.index));
             if (incoming || borrow) slot_source = -1;
+            if (!disk_serial) split_read.close();
+            auto* kv_stream = split_read.active() ? &split_read : nullptr;
+            if (kv_stream) {
+                split_read.cancelled = [&] { return stop_req.load() || !disk_read.current(owner()); };
+                std::fprintf(stderr, "strata tier: stream_scan serial=%llu stages=%zu\n",
+                             (unsigned long long) disk_serial, stages.size() + 1);
+            }
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             const auto validate_stage = [&](size_t i, const auto& part) {
                 return with_snapshot_stage(i, [&](const auto& session, bool draft) {
                     return strata::core::conversation_snapshot_validate(part, session, g,
-                        draft ? &active_mtp().kv_state() : nullptr, err);
+                        draft ? &active_mtp().kv_state() : nullptr, err, kv_stream);
                 });
             };
             if (incoming && !StateProvider::validate_stages(*incoming, stages.size() + 1, validate_stage, err)) {
@@ -28700,9 +28714,10 @@ int main(int argc, char** argv) {
                 incoming.reset();
                 err.clear();
             }
-            if (disk_serial && !incoming) disk_read.discard();
+            if (disk_serial && !incoming) { split_read.close(); disk_read.discard(); }
             if (disk_serial && incoming && (stop_req.load() || !disk_read.current(owner()))) {
                 incoming.reset();
+                split_read.close();
                 disk_read.cancel();
                 disk_serial = 0;
             }
@@ -28754,10 +28769,16 @@ int main(int argc, char** argv) {
                                  (long long) strata::program::conv_cache::kRestoreFirstUseMib);
                     auto retry = std::move(*incoming);
                     incoming.reset();
-                    if (!conversations.put(std::move(retry)))
+                    if (!kv_stream && !conversations.put(std::move(retry)))
                         std::fprintf(stderr, "strata serve: conversation cache: could not return the skipped snapshot\n");
                     err.clear();
                 }
+            }
+            if (kv_stream && !incoming) {
+                split_read.close();
+                disk_read.cancel();
+                kv_stream = nullptr;
+                disk_serial = 0;
             }
             if (borrow) {
                 const strata::core::SavedConversation* donor = conversations.find(parked.serial);
@@ -29368,7 +29389,7 @@ int main(int argc, char** argv) {
                     const int64_t ps = shared_kv_page_size();
                     const int64_t need_p = ((int64_t) incoming->live.ids.size() + ps - 1) / ps;
                     if (!evict_idle_shared_kv(need_p, slot_source, admit_slot, /*ignore_in_main=*/true, /*allow_evict_main=*/false)) {
-                        (void) conversations.put(std::move(*incoming));
+                        if (!kv_stream) (void) conversations.put(std::move(*incoming));
                         incoming.reset();
                         release_main_shared_kv();
                         const std::string oom = shared_kv_format_oom(need_p);
@@ -29378,11 +29399,60 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                if (!swapped_parked && strata::core::conversation_snapshot_restore(*incoming, active_ss(0), g,
-                        use_mtp && (stages.empty() || mtp_first) ? &active_mtp().kv_state() : nullptr, err) !=
-                    strata::core::ConversationRestore::restored) {
+                auto restore_stages = [&]() -> bool {
+                    for (size_t i = 0; i <= stages.size(); ++i) {
+                        if (!i && swapped_parked) continue;
+                        const strata::core::OnDevice on(i ? stages[i - 1]->dev : -1);
+                        const auto& src = i ? incoming->stage_images[i - 1] : *incoming;
+                        auto& dst = active_ss(i);
+                        const bool draft = use_mtp && (mtp_first ? !i : i == stages.size());
+                        if (strata::core::conversation_snapshot_restore(src, dst, g,
+                                draft ? &active_mtp().kv_state() : nullptr, err, kv_stream) !=
+                                strata::core::ConversationRestore::restored) return false;
+                        if ((i || kv_stream) && cudaDeviceSynchronize() != cudaSuccess) {
+                            err = "stage sync failed";
+                            return false;
+                        }
+                    }
+                    if (!stages.empty() && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                        for (size_t i = 0; i <= stages.size(); ++i) {
+                            const strata::core::OnDevice on(i ? stages[i - 1]->dev : -1);
+                            const auto& src = i ? incoming->stage_images[i - 1] : *incoming;
+                            const auto& dst = active_ss(i);
+                            const bool draft = use_mtp && (mtp_first ? i == 0 : i == stages.size());
+                            uint64_t hash = 0;
+                            if (!strata::core::conversation_stage_verify(src, dst, g,
+                                    draft ? &active_mtp().kv_state() : nullptr, hash, err, kv_stream)) {
+                                // Only the caller can distinguish an aborted stream (DONE)
+                                // from a fatal restore error (ERR). Never terminate twice.
+                                err = "stage " + std::to_string(i) + " readback: " + err;
+                                return false;
+                            }
+                            std::fprintf(stderr, "strata tier: boundary stage=%zu lo=%lld hi=%lld tokens=%zu hash=%016llx\n",
+                                         i, (long long) src.layer_lo, (long long) src.layer_hi, src.live.ids.size(),
+                                         (unsigned long long) hash);
+                        }
+                    }
+                    if (use_mtp && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                        uint64_t draft_hash = 0;
+                        const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
+                        const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
+                        if (!strata::core::conversation_kv_verify(draft_kv, active_mtp().kv_state(), g,
+                                int64_t(incoming->live.ids.size()), false, draft_hash, err, nullptr, kv_stream)) {
+                            err = "verifying restored draft KV: " + err;
+                            return false;
+                        }
+                        std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
+                                     (unsigned long long) draft_hash, (long long) draft_kv.cells,
+                                     active_mtp().kv_state().kv_mode, disk_serial ? "ssd" : from_ssd ? "writer" : "ram",
+                                     (long long) (active_mtp().kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
+                    }
+                    return true;
+                };
+                const bool moved = restore_stages();
+                if (!moved && !split_read.failed()) {
                     if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
-                        (void) conversations.put(std::move(*incoming));
+                        if (!kv_stream) (void) conversations.put(std::move(*incoming));
                         incoming.reset();
                         release_main_shared_kv();
                         std::fprintf(stderr, "strata serve: %s\n", err.c_str());
@@ -29390,107 +29460,83 @@ int main(int argc, char** argv) {
                         std::fflush(stdout);
                         continue;
                     }
-                    // Already prevalidated above: a failure here is fatal, never
-                    // permission to decode from a partially restored session.
                     std::printf("ERR restoring parked conversation: %s\n", err.c_str());
                     return 1;
                 }
-                bool incoming_skv_oom = false;
-                for (size_t i = 0; i < stages.size(); ++i) {   // the later stages' parts
-                    const strata::core::OnDevice on(stages[i]->dev);
-                    if (strata::core::conversation_snapshot_restore(incoming->stage_images[i], active_ss(i + 1), g,
-                            use_mtp && !mtp_first && i + 1 == stages.size() ? &active_mtp().kv_state() : nullptr, err) !=
-                        strata::core::ConversationRestore::restored) {
-                        if (strata::core::shared_kv_is_pool_oom_error(err) && cudaPeekAtLastError() == cudaSuccess) {
-                            incoming_skv_oom = true;
-                            break;
-                        }
-                        std::printf("ERR restoring parked conversation (stage CUDA%d): %s\n", stages[i]->dev,
-                                    err.c_str());
-                        return 1;
-                    }
-                    if (cudaDeviceSynchronize() != cudaSuccess) { std::printf("ERR stage sync\n"); return 1; }
-                }
-                if (incoming_skv_oom) {
-                    (void) conversations.put(std::move(*incoming));
-                    incoming.reset();
-                    release_main_shared_kv();
-                    std::fprintf(stderr, "strata serve: %s\n", err.c_str());
-                    std::printf("ERR %s\n", err.c_str());
-                    std::fflush(stdout);
-                    continue;
-                }
-                if (!stages.empty() && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_VERIFY") != nullptr) {
+                if (kv_stream && (!moved || split_read.cancelled())) {
+                    // A file or ownership failure can follow writes on an earlier
+                    // device. Drain all queues before dropping the lease; resume=0
+                    // takes the normal cold path and zeros every active carve.
                     for (size_t i = 0; i <= stages.size(); ++i) {
                         const strata::core::OnDevice on(i ? stages[i - 1]->dev : -1);
-                        const auto& src = i ? incoming->stage_images[i - 1] : *incoming;
-                        const auto& dst = active_ss(i);
-                        const bool draft = use_mtp && (mtp_first ? i == 0 : i == stages.size());
-                        uint64_t hash = 0;
-                        if (!strata::core::conversation_stage_verify(src, dst, g,
-                                draft ? &active_mtp().kv_state() : nullptr, hash, err)) {
-                            std::printf("ERR stage %zu readback: %s\n", i, err.c_str());
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            std::printf("ERR synchronizing aborted split restore\n");
                             return 1;
                         }
-                        std::fprintf(stderr, "strata tier: boundary stage=%zu lo=%lld hi=%lld tokens=%zu hash=%016llx\n",
-                                     i, (long long) src.layer_lo, (long long) src.layer_hi, src.live.ids.size(),
-                                     (unsigned long long) hash);
                     }
-                }
-                if (use_mtp && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_VERIFY") != nullptr) {
-                    uint64_t draft_hash = 0;
-                    const auto& draft_kv = stages.empty() || mtp_first ? incoming->kv.back() : incoming->stage_images.back().kv.back();
-                    const strata::core::OnDevice on_d(stages.empty() || mtp_first ? 0 : stages.back()->dev);
-                    if (!strata::core::conversation_kv_verify(draft_kv, active_mtp().kv_state(), g,
-                            int64_t(incoming->live.ids.size()), false, draft_hash, err)) {
-                        std::printf("ERR verifying restored draft KV: %s\n", err.c_str());
-                        return 1;
+                    std::fprintf(stderr, "strata tier: stream_abort serial=%llu (%s)\n",
+                                 (unsigned long long) disk_serial, moved ? "request retired" : split_read.error());
+                    const bool invalid = split_read.invalid();
+                    split_read.close();
+                    if (invalid) disk_read.discard(); else disk_read.cancel();
+                    incoming.reset();
+                    conversations.limit_reuse(0);
+                    live.clear();
+                    live_imgs.clear();
+                    checks.clear();
+                    resume = 0;
+                    from_live = false;
+                    live_ok = false;
+                    disk_serial = 0;
+                    lent_slot = -1;
+                    from_ssd = false;
+                    err.clear();
+                } else {
+                    if (kv_stream) {
+                        split_read.close();
+                        conversations.limit_reuse(0);
                     }
-                    std::fprintf(stderr, "strata serve: SNAPSHOT_VERIFY draft=%016llx cells=%lld mode=%d source=%s resident=%lld\n",
-                                 (unsigned long long) draft_hash, (long long) draft_kv.cells,
-                                 active_mtp().kv_state().kv_mode, disk_serial ? "ssd" : from_ssd ? "writer" : "ram",
-                                 (long long) (active_mtp().kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
-                }
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2 && incoming->draft_history.width) {
-                    if (!df2.import_history(incoming->live.ids, incoming->draft_history, err)) {
-                        std::printf("ERR restoring draft history: %s\n", err.c_str());
-                        return 1;
+                    if (use_df2 && incoming->draft_history.width) {
+                        if (!df2.import_history(incoming->live.ids, incoming->draft_history, err)) {
+                            std::printf("ERR restoring draft history: %s\n", err.c_str());
+                            return 1;
+                        }
+                        std::fprintf(stderr, "strata tier: draft_load rows=%zu bytes=%zu\n",
+                                     incoming->draft_history.positions.size(), incoming->draft_history.bytes());
                     }
-                    std::fprintf(stderr, "strata tier: draft_load rows=%zu bytes=%zu\n",
-                                 incoming->draft_history.positions.size(), incoming->draft_history.bytes());
-                }
 #endif
-                live = std::move(incoming->live.ids);
-                live_imgs = std::move(incoming->live.imgs);
-                if (stages.empty()) {
-                    checks = std::move(incoming->checkpoints);
-                } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
-                    strata::core::ConversationCheckpointSplit cs;
-                    cs.stage0 = std::move(incoming->checkpoints);
-                    for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
-                    if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
-                }
-                cvec_cached = incoming->cvec;
+                    live = std::move(incoming->live.ids);
+                    live_imgs = std::move(incoming->live.imgs);
+                    if (stages.empty()) {
+                        checks = std::move(incoming->checkpoints);
+                    } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
+                        strata::core::ConversationCheckpointSplit cs;
+                        cs.stage0 = std::move(incoming->checkpoints);
+                        for (auto& si : incoming->stage_images) cs.parts.push_back(std::move(si.checkpoints));
+                        if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                    }
+                    cvec_cached = incoming->cvec;
 #ifdef STRATA_WITH_LOOP
-                loop_key_cached = incoming->loop_key;
+                    loop_key_cached = incoming->loop_key;
 #endif
-                resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
-                from_live = taken.live;
-                if (!swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
-                    std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
-                    for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
+                    resume = taken.tokens;   // (parked.tokens unless the image came from the SSD tier)
+                    from_live = taken.live;
+                    if (!kv_stream && !swapped_parked && ::strata::program::RuntimeConfig::value("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                        std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
+                        for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
 #ifdef STRATA_WITH_LOOP
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
-                                         loop_key_cached);
+                        conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live,
+                                             loop_key_cached);
 #else
-                    conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
+                        conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv), live);
 #endif
+                    }
+                    incoming.reset(); // Running-state/checkpoint copies are no longer needed.
+                    restored_serial = disk_serial;
+                    lent_slot = -1;   // (the main session holds the parked conversation now)
+                    restore_copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 }
-                incoming.reset(); // Running-state/checkpoint copies are no longer needed.
-                restored_serial = disk_serial;
-                lent_slot = -1;   // (the main session holds the parked conversation now)
-                restore_copy_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             }
 #ifdef STRATA_WITH_LOOP
             if (want_cvec != cvec_cached || want_loop_key != loop_key_cached) {
@@ -29556,7 +29602,7 @@ int main(int argc, char** argv) {
                 }
             }
             int64_t reread_to = -1;   // STRATA_CKPT_REREAD only: read [0, reread_to) again instead of restoring
-            if (resume == 0) {
+            auto reset_for_cold = [&] {
                 strata::core::session_zero(active_ss(0), g, nullptr, main_cs);
                 cudaStreamSynchronize(main_stream);
                 for (size_t i = 0; i < stages.size(); ++i) {
@@ -29570,6 +29616,9 @@ int main(int argc, char** argv) {
                     strata::core::shared_kv_release_from(*mb, 0, nullptr);
                 }
                 checks.clear();
+            };
+            if (resume == 0) {
+                reset_for_cold();
             } else if (!from_live) {
                 ConvCheckpoint* c = nullptr;
                 for (ConvCheckpoint& k : checks) if ((int64_t) k.ids.size() == resume) c = &k;
@@ -29714,6 +29763,15 @@ int main(int argc, char** argv) {
                              conversations.size(), conversations.bytes());
             } else {
                 disk_read.cancel();
+                if (kv_stream && restore_copy_ms && resume > 0 && reread_to < 0) {
+                    // The request retired after the final block, while restoring
+                    // its checkpoint or draft. Do not decode from that state.
+                    resume = 0;
+                    from_live = false;
+                    live.clear();
+                    live_imgs.clear();
+                    reset_for_cold();
+                }
             }
             tr("request", n, geni ? 1 : 0);
             req_times = ReqTimes{};

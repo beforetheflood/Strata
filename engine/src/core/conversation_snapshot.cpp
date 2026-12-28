@@ -664,12 +664,12 @@ bool conversation_kv_save(ConversationKv& image, const QsaState& st, const Model
 }
 
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                              int64_t upto, bool index, std::string& error) {
+                              int64_t upto, bool index, std::string& error, const SessionReadStream* stream) {
     Layout l{};
     if (!layout(st, g, upto, index, l, error)) return false;
     if (!valid(st, l, upto, error)) return false;
     const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const auto src = session_kv_parts(image, stream);
     if (image.format != l.format || image.cells != l.cells || image.heads != g.n_head_kv ||
         image.head_dim != g.head_dim || image.page_size != l.page_size || image.pooled_rows != l.pooled_rows ||
         image.idx_dim != g.idx_key_dim) {
@@ -677,7 +677,7 @@ bool conversation_kv_validate(const ConversationKv& image, const QsaState& st, c
         return false;
     }
     for (size_t i = 0; i < src.size(); ++i)
-        if (src[i]->size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
+        if (src[i].size() != sizes[i]) { error = "conversation snapshot: invalid K/V payload size"; return false; }
     const auto dst = pools(st);
     for (size_t i = 0; i < src.size(); ++i)
         if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
@@ -827,12 +827,12 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
 }
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
-                             int64_t upto, bool index, std::string& error) {
+                             int64_t upto, bool index, std::string& error, const SessionReadStream* stream) {
     // STRATA_PARK_VRAM_MIB: from the image's VRAM slot when it holds every part (no host buffer is read: no join)
     const VramKvSlot* slot = vram_kv_find(image.dev_tag);
     if (slot == nullptr) conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
-    const std::array<const ConversationBuffer*,5> src = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    if (!conversation_kv_validate(image, st, g, upto, index, error, stream)) return false;
+    const auto src = session_kv_parts(image, stream);
     const auto dst = pools(st);
     if (st.shared_kv) {
         conversation_park_join();
@@ -842,25 +842,25 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         }
         const int64_t n_pages = (upto + image.page_size - 1) / image.page_size;
         for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() == 0) continue;
+            if (src[i].size() == 0) continue;
             if (!shared_kv_restore_layer_array(*st.shared_kv, st.shared_kv_layer_idx, (int) i, n_pages,
                     [&](size_t logical_off, void* dev_dst, size_t bytes) {
-                        return src[i]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                        return src[i].visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                             return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
                         });
                     }, error)) return false;
         }
-        if (src[4]->size() > 0) {
+        if (src[4].size() > 0) {
             if (st.idx_pooled_shared) {
                 const int64_t n_completed = upto / strata::kernels::qsa_real_shapes().idx_block;
                 if (n_completed > 0 && !shared_kv_restore_idx_pooled(*st.shared_kv, st.shared_kv_layer_idx, n_completed,
                         [&](size_t logical_off, void* dev_dst, size_t bytes) {
-                            return src[4]->visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+                            return src[4].visit(logical_off, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                                 return transfer(static_cast<uint8_t*>(dev_dst) + (at - logical_off), p, n, error);
                             });
                         }, error)) return false;
             } else {
-                if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (!src[4].visit(0, src[4].size(), [&](const uint8_t* p, size_t n, size_t at) {
                         return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
                     })) return false;
                 if (!sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
@@ -869,7 +869,7 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         return true;
     }
     std::array<size_t,5> sizes{}, off{};
-    for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i]->size();
+    for (size_t i = 0; i < src.size(); ++i) sizes[i] = src[i].size();
     if (slot != nullptr && !vram_kv_locate(*slot, image.dev_tag, sizes, off)) { slot = nullptr; conversation_park_join(); }
     if (slot != nullptr) {
         for (size_t i = 0; i < src.size(); ++i)
@@ -878,28 +878,28 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
-    if (park_host_memcpy_on() && st.kv_mode != 0) {
+    if (!stream && park_host_memcpy_on() && st.kv_mode != 0) {
         std::vector<HostCopySpan> host_spans;
         for (size_t i = 0; i < 4; ++i) {
-            if (src[i]->size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
-            if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+            if (src[i].size() > 0 && !dst[i]) { error = "conversation snapshot: missing state buffer"; return false; }
+            if (!src[i].visit(0, src[i].size(), [&](const uint8_t* p, size_t n, size_t at) {
                     host_spans.push_back({static_cast<uint8_t*>(dst[i]) + at, p, n});
                     return true;
                 })) return false;
         }
         parallel_host_memcpy(host_spans);
-        if (!src[4]->visit(0, src[4]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+        if (!src[4].visit(0, src[4].size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[4]) + at, p, n, error);
             })) return false;
-        if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
+        if (src[4].size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
         sync_ring_positions(st, upto, upto);
         return refresh_residency(st, g, upto, error);
     }
     for (size_t i = 0; i < src.size(); ++i)
-        if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+        if (!src[i].visit(0, src[i].size(), [&](const uint8_t* p, size_t n, size_t at) {
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
-    if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
+    if (src[4].size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;
     sync_ring_positions(st, upto, upto);
     return refresh_residency(st, g, upto, error);
 }
@@ -1296,9 +1296,9 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
 
 bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
                             int64_t upto, bool index, uint64_t& fingerprint, std::string& error,
-                            const uint8_t* restored_dead) {
+                            const uint8_t* restored_dead, const SessionReadStream* stream) {
     conversation_park_join();
-    if (!conversation_kv_validate(image, st, g, upto, index, error)) return false;
+    if (!conversation_kv_validate(image, st, g, upto, index, error, stream)) return false;
     std::array<uint8_t, 65536> buffer;
     uint64_t hash = 1469598103934665603ull;
     auto compare = [&](const void* device, const uint8_t* expected, size_t bytes, bool include_hash) {
@@ -1314,16 +1314,16 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         }
         return true;
     };
-    const std::array<const ConversationBuffer*, 5> saved = {&image.k, &image.v, &image.k_scale, &image.v_scale, &image.pooled};
+    const auto saved = session_kv_parts(image, stream);
     const auto authoritative = pools(st);
     for (size_t i = 0; i < saved.size(); ++i) {
         // A speculative window can have written past the committed prefix. Checkpoint restore
         // explicitly replaces pooled[floor(upto / idx_block)] with the checkpoint's idx_dead.
         // Compare that row too, but against the authoritative checkpoint, not the speculative row.
         const size_t spare = i == 4 && index && upto > 0 && restored_dead ? size_t(g.idx_key_dim) * sizeof(float) : 0;
-        if (spare > saved[i]->size()) { error = "conversation snapshot: missing spare row"; return false; }
-        const size_t bytes = saved[i]->size() - spare;
-        if (!saved[i]->visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
+        if (spare > saved[i].size()) { error = "conversation snapshot: missing spare row"; return false; }
+        const size_t bytes = saved[i].size() - spare;
+        if (!saved[i].visit(0, bytes, [&](const uint8_t* p, size_t n, size_t at) {
                 return compare(static_cast<const uint8_t*>(authoritative[i]) + at, p, n, true);
             })) { error += " part=" + std::to_string(i); return false; }
         if (spare && !compare(static_cast<const uint8_t*>(authoritative[i]) + bytes, restored_dead, spare, true)) {
@@ -1336,10 +1336,10 @@ bool conversation_kv_verify(const ConversationKv& image, const QsaState& st, con
         const int64_t end = image.cells / image.page_size;
         const int64_t begin = std::max<int64_t>(0, end - st.n_slots);
         for (size_t i = 0; i < 4; ++i) {
-            if (saved[i]->empty()) continue;
-            const size_t page_bytes = saved[i]->size() / size_t(end);
+            if (saved[i].empty()) continue;
+            const size_t page_bytes = saved[i].size() / size_t(end);
             for (int64_t page = begin; page < end; ++page)
-                if (!saved[i]->visit(size_t(page) * page_bytes, page_bytes,
+                if (!saved[i].visit(size_t(page) * page_bytes, page_bytes,
                         [&](const uint8_t* p, size_t n, size_t at) {
                             const size_t offset = size_t(page % st.n_slots) * page_bytes + at - size_t(page) * page_bytes;
                             return compare(static_cast<const uint8_t*>(resident[i]) + offset, p, n, false);
