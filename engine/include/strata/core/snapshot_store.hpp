@@ -591,7 +591,7 @@ public:
     /// flight.  Checked before anything is evicted; entries go for it as they do for the cap.  The codec checks once more: the
     /// disk can fill up in between.
     /// `*kind`: storage (no disk space) or another file error, which a later try may pass; none when the tier refused it.
-    /// `keep`: the serial of an entry that is never evicted for this write (0: none).
+    /// `keep`: the serial of an entry that is not evicted for this write, unless `image` replaces it (0: none).
     bool put(const Image& image, const SessionFileIdentity& id, std::string& error, uint64_t* serial_out = nullptr,
              const Options& options = {}, SessionError* kind = nullptr, uint64_t keep = 0) {
         if (kind) *kind = SessionError::none;
@@ -1257,22 +1257,24 @@ private:
         std::map<PageKey, size_t> removable;
         for (size_t i = 0; i < entries_.size(); ++i) {
             const auto& entry = entries_[i];
-            if (entry.peer || entry.readers || (keep && entry.serial == keep)) continue;
+            const bool replaces = incoming && superseded_by(entry, *incoming);   // (it would go anyway, also when kept)
+            if (entry.peer || entry.readers || (keep && entry.serial == keep && !replaces)) continue;
             fixed -= entry.inline_bytes() + entry.index_bytes;
             if (entry.pages) for (const auto& p : *entry.pages) {
                 if (++removable[p.key()] == refs_.at(p.key())) fixed -= p.bytes;
             }
-            if (incoming && replaced == SIZE_MAX && superseded_by(entry, *incoming)) replaced = i;
+            if (replaces && replaced == SIZE_MAX) replaced = i;
             if (lru == SIZE_MAX || entry.used < entries_[lru].used) lru = i;
         }
         // If even evicting every candidate cannot make room, leave them all intact.
+        const char* reason = limit < budget_.cap ? "disk" : "quota";
         limit = std::min(limit, budget_.cap);
         if (need > limit || fixed > limit - need || budget_.reserved > limit - need - fixed) return false;
         const size_t victim = replaced == SIZE_MAX ? lru : replaced;
         if (victim == SIZE_MAX) return false;
         const auto bytes = entries_[victim].bytes + entries_[victim].index_bytes;
         if (!drop_locked(victim, /*quota=*/true)) return false;
-        std::fprintf(stderr, "strata tier: evict reason=quota bytes=%llu\n", (unsigned long long)bytes);
+        std::fprintf(stderr, "strata tier: evict reason=%s bytes=%llu\n", reason, (unsigned long long)bytes);
         ++evicted_;
         return true;
     }

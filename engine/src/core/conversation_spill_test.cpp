@@ -459,6 +459,37 @@ void incremental(const fs::path& root) {
     check(store.put(fork, id, error, &second) && verify(second, fork) && store.bytes() == disk() &&
           !store.budget().reserved, "quota: exact-fit private page after retry");
     store.clear();
+
+    // The disk minimum on a layer split: two stages, and shared groups which
+    // only leave the disk with the last snapshot that uses them.
+    store.close();
+    check(store.open(root, 64u << 20, error, nullptr, &id) && store.put(unrelated, id, error), "split floor: open");
+    const uint64_t size = disk(), floor = 1u << 30;
+    uint64_t total = 0;
+    SessionWriteOptions least;
+    least.min_free_bytes = floor;
+    least.free_space = [&](const std::string& path, uint64_t& out) {   // (under put()'s lock: not store.dir())
+        out = total;
+        const fs::path folder = fs::is_directory(path) ? fs::path(path) : fs::path(path).parent_path();
+        for (const auto& child : fs::directory_iterator(folder)) out -= child.file_size();
+        return true;
+    };
+    SessionError kind = SessionError::none;
+    for (const uint64_t missing : {0, 1}) {
+        store.clear();
+        check(store.put(a, id, error, &first) && store.put(b, id, error, &second) && store.find(second)->reused_bytes() == 7 * block,
+              "split floor: two snapshots share groups");
+        const auto last = *store.find(second);
+        const auto all = disk();
+        total = floor + size - 1;
+        check(!store.put(unrelated, id, error, nullptr, least, &kind) && kind == SessionError::storage && store.size() == 2 && disk() == all,
+              "split floor: not even an empty tier has the room: refused, nothing deleted");
+        total = floor + size + last.bytes + last.index_bytes - missing;   // room with the older one gone; or a byte less
+        check(store.put(unrelated, id, error, nullptr, least, &kind) && total - disk() >= floor && store.size() == 2 - missing &&
+              bool(store.find(second)) == !missing && (missing || verify(second, b)) && store.bytes() == disk(),
+              "split floor: shared groups count as freed only with their last user");
+    }
+    store.clear();
 }
 }  // namespace
 
@@ -1789,6 +1820,10 @@ int main() {
             check(one.open(groot / "one", 5 * MiB / 2, e) && one.put(live, id, e, &kept), "keep: a tier for one entry");
             check(!one.put(parked[0], id, e, nullptr, {}, &kind, kept) && kind == SessionError::none && one.find(kept), "keep: never evicted for this write");
             check(one.put(parked[0], id, e) && !one.find(kept), "keep: without it the entry goes, as before");
+            SavedConversation grown = parked[0];
+            grown.live.ids.push_back(9);
+            kept = one.entry(0).serial;
+            check(one.put(grown, id, e, nullptr, {}, &kind, kept) && one.size() == 1 && !one.find(kept), "keep: an entry the new one replaces still goes");
         }
         g.clear();
         check(!g.skip(key(parked[6])), "idle: clear() forgets everything");
