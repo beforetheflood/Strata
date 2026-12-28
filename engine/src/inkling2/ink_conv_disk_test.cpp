@@ -4,8 +4,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <random>
 
 namespace {
+void frontend(const std::string& value = {}) {
+    constexpr auto name = "STRATA_SPILL_FRONTEND_SHA256";
+#if defined(_WIN32)
+    _putenv_s(name, value.c_str());
+#else
+    if (value.empty()) unsetenv(name); else setenv(name, value.c_str(), 1);
+#endif
+}
 int failed = 0;
 #define CHECK(c) do { if (!(c)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); ++failed; } } while (0)
 namespace fs = std::filesystem;
@@ -21,8 +30,9 @@ fs::path only_file(const fs::path& d) { for (const auto& e : fs::directory_itera
 }
 
 int main() {
-    const fs::path root = fs::temp_directory_path() / ("ink_conv_disk_test_" + std::to_string(std::rand()));
-    fs::remove_all(root);
+    frontend();
+    const fs::path root = fs::temp_directory_path() / ("ink_conv_disk_test_" + std::to_string(std::random_device{}()));
+    if (!fs::create_directory(root)) return 1;
     std::string err;
     const std::string ID = "model=abc;build=0.1.73;kv=fp8;win=1024";
     std::vector<uint8_t> out; int n = 0; std::string note;
@@ -71,6 +81,7 @@ int main() {
         CHECK(d.save(seq(1, 50), {}, blob(4000, 3).data(), 4000, err));
         const fs::path q = only_file(root);
         fs::resize_file(q, fs::file_size(q) - 100);
+        d.close();
         ink2::ConvDisk d2;
         CHECK(d2.open(root.string(), 1u << 20, ID, err));
         CHECK(d2.count() == 0 && only_file(root).empty());
@@ -84,6 +95,42 @@ int main() {
         CHECK(d.load_best(ids, {pic(10, 6, 0xAA)}, out, n, note) && n == 40);
         CHECK(!d.load_best(ids, {pic(10, 6, 0xBB)}, out, n, note));
         CHECK(!d.load_best(ids, {}, out, n, note));
+    }
+    // Distinct full picture digests (not just the low word) must coexist.
+    {
+        const auto path = (root / "images").string();
+        auto a = pic(4, 6, 1), b = a;
+        b.digest.back()++;
+        ink2::ConvDisk d;
+        CHECK(d.open(path, 8000, ID, err));
+        CHECK(d.save(seq(1, 40), {a}, blob(1000, 4).data(), 1000, err));
+        CHECK(d.save(seq(1, 40), {b}, blob(1000, 5).data(), 1000, err));
+        CHECK(d.open(path, 8000, ID, err) && d.count() == 2);
+        CHECK(d.load_best(seq(1, 60), {a}, out, n, note) && out == blob(1000, 4));
+        CHECK(d.load_best(seq(1, 60), {b}, out, n, note) && out == blob(1000, 5));
+        CHECK(!d.load_best(seq(1, 60), {pic(4, 7, 1)}, out, n, note));
+    }
+    // A late device acknowledgement must not refresh a file; an in-flight
+    // read protects its bytes even while parking another slot under pressure.
+    {
+        ink2::ConvDisk::Read lease;
+        ink2::ConvDisk d, other;
+        const auto path = (root / "lease").string();
+        CHECK(d.open(path, 8000, ID, err));
+        CHECK(!other.open(path, 8000, ID, err));
+        CHECK(d.save(seq(1, 30), {}, blob(3500, 1).data(), 3500, err));
+        CHECK(d.save(seq(2, 30), {}, blob(3500, 2).data(), 3500, err));
+        CHECK(d.load_best(seq(1, 40), {}, out, n, note, 0, &lease, 1));
+        CHECK(!lease.commit(2));
+        CHECK(d.save(seq(3, 30), {}, blob(3500, 3).data(), 3500, err));
+        CHECK(!d.has(seq(1, 30), {}));
+        CHECK(d.load_best(seq(2, 40), {}, out, n, note, 0, &lease, 1));
+        CHECK(d.save(seq(4, 30), {}, blob(3500, 4).data(), 3500, err));
+        CHECK(d.has(seq(2, 30), {}) && !d.has(seq(3, 30), {}));
+        CHECK(lease.commit(1) && !lease.commit(1));
+        CHECK(d.load_best(seq(4, 40), {}, out, n, note, 0, &lease, 0));
+        d.close();
+        CHECK(!lease.commit(0));
     }
     // cap and LRU: three files of about 4 KiB under a 10 KiB cap; the one used last survives
     {
@@ -159,11 +206,30 @@ int main() {
         CHECK(d.save(seq(700, 100), {}, blob(30000, 4).data(), 30000, err));
         CHECK(d.count() == 2 && d.total_bytes() <= CAP && d.has(seq(700, 100), {}) && d.has(seq(1, 200), {}));
         // a restart sees the same: one file per chat
+        CHECK(d.written_bytes() > 0);
+        d.close();
         ink2::ConvDisk d2;
         CHECK(d2.open(r3.string(), CAP, ID, err) && d2.count() == 2);
         auto ids = seq(1, 200); ids.push_back(999);
         CHECK(d2.load_best(ids, {}, out, n, note) && n == 200 && out == blob(45000, 3));
-        CHECK(d.written_bytes() > 0);
+    }
+    {
+        ink2::ConvDisk d;
+        const auto dir = (root / "frontend").string();
+        CHECK(d.open(dir, 1u << 20, ID, err));
+        CHECK(d.save(seq(1, 8), {}, blob(100, 1).data(), 100, err));
+        frontend("invalid");
+        CHECK(!d.open(dir, 1u << 20, ID, err));
+        frontend();
+        CHECK(d.open(dir, 1u << 20, ID, err) && d.count() == 1);
+        frontend(std::string(64, 'a'));
+        CHECK(d.open(dir, 1u << 20, ID, err) && d.count() == 0);
+        CHECK(d.save(seq(1, 8), {}, blob(100, 1).data(), 100, err));
+        CHECK(d.open(dir, 1u << 20, ID, err) && d.count() == 1);
+        CHECK(d.load_best(seq(1, 9), {}, out, n, note) && n == 8 && out == blob(100, 1));
+        frontend(std::string(64, 'b'));
+        CHECK(d.open(dir, 1u << 20, ID, err) && d.count() == 0);
+        frontend();
     }
     fs::remove_all(root);
     if (failed) { std::fprintf(stderr, "ink_conv_disk_test: %d failed\n", failed); return 1; }

@@ -933,13 +933,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 }
                 // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
                 ParkedConv from_file;
+                ConvDisk::Read disk_read;
                 bool have_file = false;
                 if (pi < 0 && disk_on) {
                     std::vector<uint8_t> payload;
                     std::string fnote;
                     int fn = 0;
                     const double t0 = now_s();
-                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
+                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl), &disk_read, rq.slot)) {
                         auto st = backend.parked_from_bytes(payload.data(), payload.size());
                         if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
                             from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
@@ -966,7 +967,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                     }
                     park_current(rq);                                  // the slot's own conversation changes places with the parked one
                     parked_done = true;
-                    if (backend.unpark_slot(rq.slot, pl, *taken.st)) {
+                    if (backend.unpark_slot(rq.slot, pl, *taken.st) && (!have_file || disk_read.commit(rq.slot))) {
                         reuse = pl;
                         rq.cached_prefix = taken.prefix;
                         rq.prompt_ckpt_prefix = taken.prefix;          // the checkpoint came back with it: the next request can use it again

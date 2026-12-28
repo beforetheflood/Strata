@@ -774,9 +774,7 @@ class ConversationCacheOnDisk(unittest.TestCase):
         self.run_first(d, P1, vision=True, images=[self.pic["a"]])
         self.assertEqual(len(self.files(d)), 1)
         follow = P1 + [51, 52, 53]
-        e = self.eng(d, vision=True)
-        self.addCleanup(e.close)
-        tokens, reuse = e.request(follow, pin=None, images=[self.pic["a_again"]])     # another file, the same pixels
+        tokens, reuse = self.run_first(d, follow, vision=True, images=[self.pic["a_again"]])  # another file, the same pixels
         self.assertEqual(reuse, len(TEXT) + PIC_ROWS + len(Q1) - 1)
         self.assertEqual(tokens, self.cold(follow, [self.pic["a"]], vision=True))
         e2 = self.eng(d, vision=True)

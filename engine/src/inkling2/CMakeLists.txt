@@ -112,6 +112,7 @@ endif()
 add_library(strata_inkling_core STATIC
   ${_ink_engine_root}/src/artifact/strata_reader.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/inkling2_loop.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/ink_conv_disk.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_cpu_backend.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx2.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ink_host_avx512.cpp
