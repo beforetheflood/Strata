@@ -3,6 +3,8 @@
 #include "strata/core/conversation_file.hpp"
 #include "strata/core/snapshot_store.hpp"
 
+#include <unordered_map>
+
 namespace strata::core {
 
 // Native Flash-Next and q4_lite use the same in-memory representation.
@@ -102,6 +104,46 @@ struct ConversationStateProvider {
 };
 
 using ConversationSpill = SnapshotStore<ConversationStateProvider>;
+
+/// What the idle and stop writers of a persistent tier did, by conversation state (`key`: the same tokens, pictures and
+/// adapters), so one pass over the parked conversations writes each at most once.  An entry gone from the tier was pushed out
+/// for room (a read leaves it there): writing it again would push out the next one, without end when the tier is smaller than
+/// the parked set.  So it is not written again until the conversation changes.  `rewrite`: except the live conversation, whose
+/// entry the pass itself never pushes out (put's `keep`).  The serve loop's thread only.
+class SpillWriteGuard {
+public:
+    /// `on_tier`: whether the tier still holds a serial
+    explicit SpillWriteGuard(std::function<bool(uint64_t serial)> on_tier) : on_tier_(std::move(on_tier)) {}
+    /// the serial `key` was written under, while the tier still holds it; else 0
+    uint64_t held(uint64_t key, bool rewrite = false) {
+        const auto it = done_.find(key);
+        if (it == done_.end()) return 0;
+        if (on_tier_(it->second)) return it->second;
+        done_.erase(it);
+        if (!rewrite) skip_[key] = kForGood;
+        return 0;
+    }
+    /// true: not to be written now
+    bool skip(uint64_t key, bool rewrite = false) {
+        if (held(key, rewrite) != 0) return true;
+        const auto it = skip_.find(key);
+        return it != skip_.end() && (it->second == kForGood || it->second == period_);
+    }
+    void written(uint64_t key, uint64_t serial) { done_[key] = serial; skip_.erase(key); }
+    /// not written.  No disk space or a file error: tried again in the next period; anything else: not in this state.
+    void refused(uint64_t key, SessionError why) {
+        skip_[key] = why == SessionError::storage || why == SessionError::io ? period_ : kForGood;
+    }
+    void next_period() { ++period_; }   // a new idle period, or the stop
+    void clear() { done_.clear(); skip_.clear(); }
+
+private:
+    static constexpr uint64_t kForGood = UINT64_MAX;
+    std::function<bool(uint64_t)> on_tier_;
+    std::unordered_map<uint64_t, uint64_t> done_;   // key -> its serial on the tier
+    std::unordered_map<uint64_t, uint64_t> skip_;   // key -> the period it was refused in, or kForGood
+    uint64_t period_ = 0;
+};
 
 /// The best prefix a parked image gives `prompt`, by the RAM cache's rule (its live state or a checkpoint, same pictures, same
 /// steering): for the images the background writer still holds in RAM.  {tokens, live}; tokens 0 = none.
