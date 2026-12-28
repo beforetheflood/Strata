@@ -7939,25 +7939,35 @@ struct Model::Impl {
         return n;
     }
 
-    bool restore(int64_t limit) {
+    bool restore(int64_t limit, std::string* error) {
         const int b = best_check(limit);
         if (b < 0) return false;
         const Check& c = check_at(b);
+        // Do not retire any checkpoint buffer until every queued copy has
+        // drained, including when a later enqueue or device fence fails.
+        cudaError_t first = cudaSuccess;
+        const auto record = [&](cudaError_t rc) {
+            if (first == cudaSuccess) first = rc;
+            return rc == cudaSuccess;
+        };
         for (size_t i = 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {   // (a group's members hold the same state: the lead's copy)
                 Layer& l = member(L[i], m);
                 Dev& d = devs[(size_t) l.dev];
-                cudaSetDevice(d.id);
-                cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st);
+                if (!record(cudaSetDevice(d.id))) continue;
+                record(cudaMemcpyAsync(l.win, c.win[i].data(), c.win[i].size(), cudaMemcpyHostToDevice, d.st));
                 if (l.c_kv) {
-                    cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st);
-                    cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
-                                    cudaMemcpyHostToDevice, d.st);
+                    record(cudaMemcpyAsync(l.c_kv, c.comp[2 * i].data(), c.comp[2 * i].size() * 4, cudaMemcpyHostToDevice, d.st));
+                    record(cudaMemcpyAsync(l.c_score, c.comp[2 * i + 1].data(), c.comp[2 * i + 1].size() * 4,
+                                           cudaMemcpyHostToDevice, d.st));
                 }
             }
-        for (Dev& d : devs) {
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+        for (Dev& d : devs)
+            if (record(cudaSetDevice(d.id))) record(cudaStreamSynchronize(d.st));
+        if (first != cudaSuccess) {
+            if (error) *error = cudaGetErrorString(first);
+            reset();
+            return false;
         }
         pos = c.pos;
         toks.resize((size_t) pos);
@@ -7977,8 +7987,8 @@ struct Model::Impl {
     // every window ring (the DSpark blocks' included), the compressors' partial groups and each KV source's compressed
     // KV and index keys up to it (rows 0 .. pos / ratio, the groups its position completed; one the prompt has not
     // completed yet lives in the compressor's partial group).  A tensor parallel group's members hold the same state,
-    // so one member's ring is saved and written back into all of them.  Text only: a conversation that holds pictures
-    // is not a slot (the Engram history's rows are the tokens' again, no -1 among them).
+    // so one member's ring is saved and written back into all of them. A completed picture's span travels with
+    // its slot index; the Engram history must exclude those rows even after the embeddings have been released.
     static constexpr uint64_t kSlotMagic = 0x31544f4c53345344ull;   // "DS4SLOT1" (little endian)
 
     int64_t src_rows(const Src& s, int64_t at = -1) const { return (at < 0 ? pos : at) / std::max(1, s.ratio); }
@@ -8040,8 +8050,8 @@ struct Model::Impl {
         put(&n, 8);
         put(toks.data(), (size_t) n * 4);
         for (Dev& d : devs) {   // (the devices' work ends before their state is read)
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamSynchronize(d.st));
         }
         for (size_t i = 0; i < L.size(); ++i) {
             const Layer& l = L[i];
@@ -8118,7 +8128,8 @@ struct Model::Impl {
         return (uint64_t) off;
     }
 
-    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
+    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err,
+                   const std::vector<SlotPicture>& pictures) {
         size_t off = 0;
         bool wrote = false, ok = false;
         // a load that stops after some of another conversation's state went into the layers leaves a state no
@@ -8166,9 +8177,13 @@ struct Model::Impl {
         std::vector<int32_t> toks_in((size_t) n);
         std::memcpy(toks_in.data(), data + off, (size_t) n * 4);
         off += (size_t) n * 4;
+        if (!slot_pictures_valid(pictures, toks_in, img_tok)) {
+            err = "invalid picture spans in the kept conversation";
+            return false;
+        }
         for (Dev& d : devs) {   // (their work ends before the state is written over)
-            cudaSetDevice(d.id);
-            cudaStreamSynchronize(d.st);
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamSynchronize(d.st));
         }
         for (size_t i = 0; i < L.size(); ++i) {
             Layer& l = L[i];
@@ -8188,7 +8203,7 @@ struct Model::Impl {
             wrote = true;
             for (int m = 0; m < l.nm; ++m) {
                 Layer& lm = member(l, m);
-                cudaSetDevice(devs[(size_t) lm.dev].id);   // (a tensor-parallel group's members sit on different GPUs: #4350)
+                CK(cudaSetDevice(devs[(size_t) lm.dev].id));   // (a tensor-parallel group's members sit on different GPUs: #4350)
                 if (cudaMemcpy(lm.win, data + off, (size_t) wb, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = l.name + "window ring: " + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -8209,7 +8224,7 @@ struct Model::Impl {
                 }
                 for (int m = 0; m < l.nm; ++m) {
                     Layer& lm = member(l, m);
-                    cudaSetDevice(devs[(size_t) lm.dev].id);
+                    CK(cudaSetDevice(devs[(size_t) lm.dev].id));
                     if (cudaMemcpy(lm.c_kv, data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess ||
                         cudaMemcpy(lm.c_score, data + off + cb, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
                         err = l.name + "compressor's group: " + cudaGetErrorString(cudaGetLastError());
@@ -8239,7 +8254,7 @@ struct Model::Impl {
             }
             for (size_t di = 0; di < devs.size(); ++di) {
                 if (s.ckv[di] == nullptr && s.ik[di] == nullptr) continue;
-                cudaSetDevice(devs[di].id);
+                CK(cudaSetDevice(devs[di].id));
                 if (s.ckv[di] != nullptr && cudaMemcpy(s.ckv[di], data + off, cb, cudaMemcpyHostToDevice) != cudaSuccess) {
                     err = "source layer " + std::to_string(s.layer) + "'s compressed KV: " + cudaGetErrorString(cudaGetLastError());
                     return false;
@@ -8312,15 +8327,20 @@ struct Model::Impl {
         }
         std::memcpy(&end, data + off, 8);
         off += 8;
-        if (end != kSlotMagic) {
+        if (end != kSlotMagic || off != bytes) {
             err = "the slot does not end where it should";
             return false;
+        }
+        for (Dev& d : devs) {  // pageable H2D copies above use the default stream
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamSynchronize(nullptr));
         }
         pos = n_pos;
         toks.swap(toks_in);
         ctoks.resize((size_t) pos);
         for (size_t i = 0; i < (size_t) pos; ++i)
             ctoks[i] = toks[i] < pk.eg_vocab ? pk.eg_map[(size_t) toks[i]] : 0;
+        for (const auto& p : pictures) std::fill_n(ctoks.begin() + p.start, p.len, -1);
         for (int k = 0; k < 3; ++k) ck[k] = std::move(got[k]);   // (the slot's own; the old ones held the state
                                                                // this one replaced)
         mk = std::move(got_mk);
@@ -15980,15 +16000,43 @@ void Model::checkpoint(int slot) { p_->checkpoint(slot); }
 void Model::mark(bool shared) { p_->mark(shared); }
 int Model::marks_cap() const { return Impl::marks_cap(); }
 size_t Model::check_bytes() const { return p_->check_bytes(); }
-bool Model::restore(int64_t limit) { return p_->restore(limit); }
+bool Model::restore(int64_t limit, std::string* error) { return p_->restore(limit, error); }
 void Model::pin() { p_->pin(); }
 std::vector<int64_t> Model::check_positions() const { return p_->check_positions(); }
 int64_t Model::restorable(int64_t limit) const { return p_->restorable(limit); }
 uint64_t Model::slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at) { return p_->slot_save(out, err, at); }
-bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err) {
-    return p_->slot_load(data, bytes, n_pos, err);
+bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err,
+                      const std::vector<SlotPicture>& pictures) {
+    return p_->slot_load(data, bytes, n_pos, err, pictures);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
+std::string Model::slot_runtime() const {
+    // --experts auto and DS4_TOPK are resolved into each layer's actual k_exp.
+    // Bind the loaded split, not device ordinals or the requested TP width.
+    std::ostringstream id;
+    const auto device = [&](int ordinal, const char* role) {
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, ordinal) != cudaSuccess) return false;
+        id << role << prop.name << ':' << prop.major << '.' << prop.minor;
+        return true;
+    };
+    for (const auto& d : p_->devs) if (!device(d.id, " device=")) return {};
+    for (const auto& peer : p_->peer_devs) if (!device(peer.d.id, " peer=")) return {};
+    id << " layout=";
+    for (const auto& l : p_->L) id << l.dev << ':' << l.nm << ':' << l.k_exp << ',';
+    const int yoco = p_->yoco_layer();
+    id << " prefill=" << p_->chunk << ':' << yoco << ':' << p_->yoco_keep(yoco)
+       << " vision=" << (p_->img_tok < 0 ? -1 : int(p_->vt.cpu_mode()));
+    if (p_->disk_skip_w > 0 || p_->ram_skip_w > 0) {
+        id << " skip=" << std::hexfloat << p_->disk_skip_w << ':' << p_->ram_skip_w << ':' << p_->disk_skip_from;
+        if (p_->disk_skip_auto)
+            id << " auto=" << p_->disk_skip_window << ':' << p_->disk_skip_settle << ':' << p_->disk_skip_budget;
+    }
+    const auto weights = os::slot_weight_digest(p_->pk);
+    if (weights.empty()) return {};
+    id << " weights=" << weights;
+    return id.str();
+}
 void Model::settle_idle(const std::atomic<bool>& cancel) { p_->cache_settle_idle(cancel); }
 bool Model::router_nonfinite() { return p_->router_nonfinite(); }
 void Model::save_profile() const { p_->save_profile(); }

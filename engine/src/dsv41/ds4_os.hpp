@@ -10,6 +10,7 @@
 #include "ds4_os_apple.h"   // the Linux calls the body uses, on macOS
 #endif
 
+#include "strata/core/sha256.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -379,6 +380,35 @@ inline bool pread_full(fd_t f, void* dst, uint64_t n, uint64_t off) {
         p += r, off += r, n -= r;
     }
     return true;
+}
+
+// Match the session codec's sampling ranges. Read the open pack in its
+// original order (including Engram shards), respecting its direct-I/O path.
+template<class Pack>
+inline std::string slot_weight_digest(const Pack& pk) {
+    if (pk.files.empty() || pk.files.size() != pk.fds.size()) return {};
+    core::Sha256 hash;
+    std::vector<uint8_t> buf(1u << 20);
+    for (size_t i = 0; i < pk.files.size(); ++i) {
+        const uint64_t size = file_size(pk.fds[i]);
+        if (!size) return {};
+        hash.update(reinterpret_cast<const uint8_t*>(&size), sizeof size);
+        const auto head = std::min<uint64_t>(size, buf.size());
+        const auto tail = std::min<uint64_t>(size - head, buf.size());
+        if (!pk.read_at(int(i), 0, head, buf.data())) return {};
+        hash.update(buf.data(), size_t(head));
+        if (tail) {
+            if (!pk.read_at(int(i), size - tail, tail, buf.data())) return {};
+            hash.update(buf.data(), size_t(tail));
+        }
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out;
+    for (uint8_t b : hash.finish()) {
+        out += hex[b >> 4];
+        out += hex[b & 15];
+    }
+    return out;
 }
 
 /// One read request inside a parallel overlapped batch (`OverlappedBatchIO::execute` / `pread_batch_overlapped`).

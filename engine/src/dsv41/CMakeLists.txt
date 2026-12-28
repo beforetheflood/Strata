@@ -406,6 +406,16 @@ if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   endif()
 endif()
 
+if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_slot_disk_test.cpp")
+  add_executable(ds4_slot_disk_test "${_dsv41_tests_dir}/ds4_slot_disk_test.cpp")
+  target_include_directories(ds4_slot_disk_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${_dsv41_engine_root}/include"
+  )
+  set_target_properties(ds4_slot_disk_test PROPERTIES RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+  add_test(NAME ds4_slot_disk_test COMMAND ds4_slot_disk_test)
+endif()
+
 # Host multi-vendor architecture & policy unit test (zero GPU required).
 if(STRATA_BUILD_TESTS AND EXISTS "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")
   add_executable(ds4_mv_arch_test "${_dsv41_tests_dir}/ds4_mv_arch_test.cpp")

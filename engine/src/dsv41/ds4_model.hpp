@@ -12,6 +12,7 @@
 // model altogether (another chat answered in between) is a slot: slot_save / slot_load take the same state - the
 // compressed KV and index keys included, which a checkpoint leaves in place - through a file or a host buffer.
 #pragma once
+#include "ds4_slot_picture.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -247,7 +248,7 @@ public:
     /// Keep the state at the current position in checkpoint slot 0 or 1 (the end of a prompt, the position before it);
     /// restore(limit) goes back to the latest one at or before limit (-1: none).
     void checkpoint(int slot = 0);
-    bool restore(int64_t limit);
+    bool restore(int64_t limit, std::string* error = nullptr);
     int64_t restorable(int64_t limit) const;
     /// Checkpoint 1 also becomes the anchor (kept until a restore goes before it): the position before the end of the
     /// first prompt of a run that continued in place, where a re-rendered history (earlier reasoning dropped) splits.
@@ -270,10 +271,13 @@ public:
     uint64_t slot_save(std::vector<uint8_t>& out, std::string& err, int64_t at = -1);
     /// `data` (a slot's bytes) back into the model: the state at the slot's position n_pos, as slot_save took it -
     /// what a prompt that continues the slot's tokens reads on from (the caller checked the tokens are a prefix).
-    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err);
+    bool slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::string& err,
+                   const std::vector<SlotPicture>& pictures = {});
     /// What a saved conversation must match: this engine's version, this model's geometry and files and the drafter's
     /// blocks - a slot naming anything else is not this model's state (a file's .meta says so; slot_load refuses).
     std::string slot_identity() const;
+    /// Resolved arithmetic and device layout for the managed SSD index, not part of the native RAM blob.
+    std::string slot_runtime() const;
 
     /// The vision tower: the token every position of an image's span carries (-1: no tower).
     int image_token() const;
