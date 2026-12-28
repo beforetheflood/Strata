@@ -151,10 +151,11 @@ struct SessionWriteOptions {
     SessionPhase phase;
     // tests: return an errno value to make a step fail ("write", "file_flush", "rename", "dir_flush"), 0 to go on
     std::function<int(const char* step)> fault;
-    bool new_entry = false;  // spill never replaces a name; manual SAVE still does
     // Borrowed only during synchronous split capture. One source list per stage, root first.
     const SessionStageSources* split_kv = nullptr;
     std::function<bool()> cancelled;  // checked between blocks and before publication
+    SnapshotPageWriter* page_writer = nullptr;  // only the automatic SSD tier
+    bool new_entry = false;  // spill never replaces a name; manual SAVE still does
 };
 
 // Writes a temporary file beside `path` (a unique hidden name, created exclusively: never an existing file or link;
@@ -165,6 +166,7 @@ struct SessionWriteOptions {
 // survive a power loss.  A filesystem that cannot flush a folder (EINVAL) is not a failure; `status` says so.
 // Count bytes without allocating or reading any K/V buffers.
 uint64_t session_file_size(const SavedConversation& image, const SessionWriteOptions& options = {});
+SnapshotPages session_page_layout(const SavedConversation&, const SessionWriteOptions&);
 
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
                         size_t& bytes, std::string& error, const SessionWriteOptions& options = {},
@@ -186,6 +188,7 @@ struct SessionKvSource {
     void reuse_prefix(const ConversationKv& retained, int64_t unchanged, int64_t index_block);
 };
 // `meta` carries everything but the K/V (meta.kv must be empty); `kv` supplies the layers in order.
+uint64_t session_source_file_size(const SavedConversation& meta, const std::vector<SessionKvSource>& kv);
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
                         const SessionFileIdentity& id, size_t& bytes, std::string& error,
                         const SessionWriteOptions& options = {}, SessionStatus* status = nullptr);
@@ -219,7 +222,7 @@ bool session_save_checkpoints(const std::vector<ConversationCheckpoint>& chain, 
 
 inline constexpr size_t kMaxSessionStages = 64;  // includes the root stage
 
-// A split read can borrow K/V from the validated file instead of allocating
+// A provider can borrow K/V from the validated file instead of allocating
 // every layer in RAM. The request owns the descriptor and the single block;
 // the image's vectors may move but must not be copied or retained in L1.
 class SessionReadStream {
@@ -295,7 +298,8 @@ struct SessionReadLimits {
     // carves, never infer stage count or allocation budgets from a disk record.
     std::vector<SessionReadLimits> stage_limits;
     uint64_t draft_width = 0;  // opt in to a bounded DFlash2 log trailer on split files only
-    SessionReadStream* stream = nullptr;  // only an automatic split restore can opt in
+    SessionReadStream* stream = nullptr;  // explicit automatic restore opt-in, single or split
+    std::shared_ptr<const SnapshotPages> pages{};  // SPS3 sidecar, kept through both passes
 };
 // The largest file these limits admit (UINT64_MAX when one of them is open); session_file_read applies it.
 uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);

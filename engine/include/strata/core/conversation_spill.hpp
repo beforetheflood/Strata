@@ -86,6 +86,9 @@ struct ConversationStateProvider {
 
     static uint64_t resident_bytes(const Image& s) { return s.bytes(); }
     static uint64_t encoded_bytes(const Image& s, const WriteOptions& opts) { return session_file_size(s, opts); }
+    static SnapshotPages page_layout(const Image& s, const WriteOptions& opts) {
+        return session_page_layout(s, opts);
+    }
 
     static bool write(const std::string& path, const Image& s, const SessionFileIdentity& id,
                       size_t& written, std::string& error, WriteOptions opts, SessionStatus* status) {

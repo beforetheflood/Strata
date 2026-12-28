@@ -611,6 +611,14 @@ int main() {
             auto low = l;
             low.stream = &stream;
             low.admit = [](uint64_t, std::string&) { return false; };
+            stream.budget = 1u << 20;
+            uint64_t before = 0;
+            low.progress = [&](uint64_t done, uint64_t) { before = done; };
+            SessionStatus refusal;
+            check(!session_file_read(p.string(), id, out, rd, error, low, &refusal) &&
+                  refusal.error == SessionError::memory && before <= stream.budget && !stream.active(),
+                  "refused split restore never reads an 8 MiB block on a 1 MiB budget");
+            low.progress = {};
             stream.budget = 24u << 20;
             SavedConversation meta;
             check(session_file_read(p.string(), id, meta, rd, error, low) && stream.active(),
@@ -830,6 +838,38 @@ int main() {
         size_t n = 0;
         check(session_file_read(good.string(), id, back, n, error, l) && admitted && same(back, original),
               "admitted file reads");
+        auto meta = original;
+        meta.kv.clear();
+        check(session_source_file_size(meta, layer_sources(original)) == image.size() &&
+              session_source_file_size(original, layer_sources(original)) == UINT64_MAX,
+              "single-stage borrowed layers reserve exactly the v1 file size");
+        SessionReadStream stream;
+        stream.budget = 1u << 20;
+        unsigned visits = 0;
+        uint64_t scanned = 0;
+        l.progress = [&](uint64_t done, uint64_t) { scanned = done; };
+        l.admit = [&](uint64_t, std::string&) { ++visits; return false; };
+        l.stream = &stream;
+        SessionStatus refusal;
+        check(!session_file_read(good.string(), {id.model ^ 1, id.config}, back, n, error, l, &refusal) &&
+              refusal.error == SessionError::invalid && !visits, "stream preflight checks identity before admission");
+        check(!session_file_read(good.string(), id, back, n, error, l, &refusal) && visits == 1 &&
+              refusal.error == SessionError::memory && scanned <= stream.budget && !stream.active() && same(back, original),
+              "refused single-stage restore never reads a 16 MiB block on a 1 MiB budget");
+        stream.budget = 18u << 20;
+        check(session_file_read(good.string(), id, back, n, error, l) && stream.active() &&
+              visits == 2 && scanned == image.size() && same_checkpoint(original.live, back.live) && back.kv[0].k.empty(),
+              "single-stage provider opts into a bounded read with no resident K");
+        if (stream.active()) {
+            const auto k = session_kv_parts(back.kv[0], &stream)[0];
+            size_t got = 0;
+            check(k.size() == original.kv[0].k.size() &&
+                  k.visit(0, k.size(), [&](const uint8_t* p, size_t bytes, size_t off) {
+                      std::vector<uint8_t> expect(bytes);
+                      got += bytes;
+                      return original.kv[0].k.read(expect.data(), off, bytes) && !std::memcmp(p, expect.data(), bytes);
+                  }) && got == k.size(), "single-stage replay crosses a file block");
+        }
     }
     // free-space reserve: an impossible reserve refuses the write and leaves the existing file untouched
     {

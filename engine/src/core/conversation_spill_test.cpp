@@ -13,6 +13,9 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#ifdef __linux__
+#include <sys/wait.h>
+#endif
 
 using namespace strata::core;
 namespace fs = std::filesystem;
@@ -145,6 +148,317 @@ void layouts(const fs::path& path) {
                out.stage_images[0].live.gdn == split.stage_images[0].live.gdn;
     });
 }
+void incremental(const fs::path& root) {
+    const SessionFileIdentity id{100, 200, 300, {"sm_86", "sm_86"}};
+    const uint64_t cap = 23u << 20, block = SnapshotPage::max_bytes;
+    ConversationSpill store;
+    std::string error;
+    auto open = [&] { return store.open(root, cap, error, nullptr, &id); };
+    check(open(), "incremental: open");
+    auto disk = [&] {
+        uint64_t bytes = 0;
+        for (const auto& child : fs::directory_iterator(store.dir())) bytes += child.file_size();
+        return bytes;
+    };
+    auto snapshot = [](size_t n, uint8_t tail) {
+        SavedConversation s;
+        s.geometry[1] = 2;
+        s.live.ids.resize(n, 12);
+        s.live.ids.back() = tail;
+        s.layer_hi = 1;
+        auto other = s;
+        other.layer_lo = 1;
+        other.layer_hi = 2;
+        s.stage_images.push_back(std::move(other));
+        for (auto* stage : {&s, &s.stage_images[0]}) {
+            stage->live.gdn = {tail, uint8_t(stage->layer_lo)};
+            auto& k = stage->kv.emplace_back();
+            k.page_size = 8;
+            k.cells = int64_t(n + 7) / 8 * 8;
+            k.k.resize(k.cells * 512, uint8_t(42 + stage->layer_lo));
+            k.v.resize(k.cells * 512, uint8_t(52 + stage->layer_lo));
+            k.k_scale.resize(k.cells * 4, tail);
+            k.pooled.resize(13, tail);
+        }
+        return s;
+    };
+    SessionReadLimits limits;
+    limits.stage_limits.resize(1);
+    SavedConversation a = snapshot(8200, 12);
+    limits.geometry = limits.stage_limits[0].geometry = a.geometry;
+    limits.layer_range = std::make_pair(0, 1);
+    limits.stage_limits[0].layer_range = std::make_pair(1, 2);
+    auto verify = [&](uint64_t serial, const SavedConversation& s) {
+        SavedConversation out;
+        if (!store.take_serial(serial, id, limits, out, error)) {
+            std::fprintf(stderr, "incremental: %s\n", error.c_str());
+            return false;
+        }
+        const auto same = [](const SavedConversation& restored, const SavedConversation& saved) {
+            return restored.live.ids == saved.live.ids && restored.live.gdn == saved.live.gdn &&
+                   restored.kv.size() == 1 && restored.kv.front().k == saved.kv.front().k &&
+                   restored.kv.front().v == saved.kv.front().v && restored.kv.front().pooled == saved.kv.front().pooled &&
+                   restored.kv.front().k_scale == saved.kv.front().k_scale;
+        };
+        return same(out, s) && out.stage_images.size() == 1 && same(out.stage_images[0], s.stage_images[0]);
+    };
+    uint64_t first = 0, second = 0;
+    check(store.put(a, id, error, &first) && first, "incremental: initial write");
+    if (!first) return;
+    const auto base = store.find(first).value();
+    check(base.page_bytes() == 8 * block && !base.reused_bytes() && disk() == store.bytes() &&
+          verify(first, a), "incremental: first capture charged and restored once");
+    auto b = snapshot(8265, 15);
+    b.stage_images[0].kv[0].v.visit(3, 1, [](auto* p, size_t, size_t) { *p = 99; return true; });
+    SessionWriteOptions opts;
+    opts.fault = [](const char* step) { return std::string(step) == "rename" ? ENOSPC : 0; };
+    check(!store.put(b, id, error, nullptr, opts) && store.size() == 1 && disk() == store.bytes() &&
+          !store.budget().reserved && verify(first, a), "incremental: interrupted replacement keeps parent");
+    // No second full image fits. The changed group must not inherit the
+    // candidate just because its tokens happen to match.
+    check(store.put(b, id, error, &second) && second, "incremental: append and change one complete page group");
+    if (!second) return;
+    check(store.find(second)->reused_bytes() == 7 * block && store.bytes() == disk() && store.bytes() < cap &&
+          !store.budget().reserved && store.size() == 2 && verify(first, a) && verify(second, b),
+          "incremental: only byte-identical groups are reused; keep independent live state");
+    const auto kept = disk();
+    store.close();
+    check(ConversationSpill::retained_bytes(root, id) == kept && open() && disk() == kept &&
+          store.bytes() == kept && verify(first, a) && verify(second, b),
+          "incremental: persistent restart counts shared groups once");
+    ConversationSpill::ReadLease lease({1, 2, 3});
+    SessionReadStream stream;
+    stream.budget = 24u << 20;
+    auto low = limits;
+    low.stream = &stream;
+    low.admit = [](uint64_t, std::string&) { return false; };
+    SavedConversation streamed;
+    check(store.take_serial(second, id, low, streamed, error, &lease) && stream.active() &&
+          store.drop_serial(first) && !store.drop_serial(second), "incremental: evict parent during streamed read");
+    if (stream.active()) {
+        const auto v = session_kv_parts(streamed.stage_images[0].kv.front(), &stream)[1];
+        check(v.visit(0, v.size(), [&](const uint8_t* p, size_t n, size_t at) {
+            std::vector<uint8_t> want(n);
+            return b.stage_images[0].kv[0].v.read(want.data(), at, n) && !std::memcmp(p, want.data(), n);
+        }), "incremental: second stage after donor gone");
+        stream.close();
+        check(lease.commit({1, 2, 3}), "incremental: commit after all devices");
+    }
+    check(store.bytes() == disk() && store.bytes() == store.find(second)->bytes + store.find(second)->index_bytes,
+          "incremental: ownership survives removal of the original");
+    store.close();
+    check(open() && verify(second, b), "incremental: restart with only the successor");
+    auto c = snapshot(8311, 17);
+    c.live.ids[8264] = c.stage_images[0].live.ids[8264] = 15;
+    SessionStageSources sources(2);
+    auto meta = c;
+    for (size_t i = 0; i < 2; ++i) {
+        (i ? meta.stage_images[0] : meta).kv.clear();
+        const auto& kv = (i ? c.stage_images[0] : c).kv[0];
+        auto& src = sources[i].emplace_back();
+        src.cells = kv.cells;
+        src.page_size = kv.page_size;
+        for (size_t j = 0; j < 5; ++j) src.sizes[j] = session_kv_parts(kv, nullptr)[j].size();
+        src.read = [&kv](size_t j, size_t at, void* dst, size_t n) {
+            return session_kv_parts(kv, nullptr)[j].part.read(dst, at, n);
+        };
+    }
+    opts = {};
+    opts.split_kv = &sources;
+    uint64_t third = 0;
+    check(store.put(meta, id, error, &third, opts) && store.find(third)->reused_bytes() == 7 * block &&
+          verify(third, c) && disk() == store.bytes(), "incremental: bounded S1 writer and actual contents");
+    store.clear();
+    check(!disk() && !store.bytes() && !store.budget().reserved, "incremental: last reference releases all storage");
+
+    // A -> B and A -> C. Same token prefix, different suffixes and one
+    // rewritten page in B. In particular C is not an extension of B.
+    c.live.ids[8264] = c.stage_images[0].live.ids[8264] = 12;
+    check(store.put(a, id, error, &first) && store.put(b, id, error, &second) &&
+          store.put(c, id, error, &third) && store.size() == 3 && verify(second, b) && verify(third, c),
+          "fork: branches keep separate recurrent states and KV");
+    check(store.drop_serial(first), "fork: remove the common parent");
+    store.close();
+    if (!open() || store.size() != 2) { check(false, "fork: restart"); return; }
+    check(verify(second, b) && verify(third, c) && store.bytes() == disk(),
+          "fork: restart without the parent");
+    ConversationSpill::ReadLease pin({2, 1, 4});
+    const auto pressure = snapshot(2900, 19);
+    uint64_t small = 0;
+    check(store.take_serial(second, id, low, streamed, error, &pin) && stream.active() &&
+          store.put(pressure, id, error, &small) && !store.find(third) &&
+          store.bytes() == disk() && disk() <= cap, "fork: LRU evicts C while B is pinned");
+    if (stream.active()) {
+        const auto k = session_kv_parts(streamed.kv[0], &stream)[0];
+        check(k.visit(0, k.size(), [](const uint8_t* p, size_t n, size_t) {
+            return std::all_of(p, p + n, [](auto byte) { return byte == 42; });
+        }), "fork: pinned B replays shared pages after C eviction");
+        stream.close();
+        pin.cancel();
+    }
+    check(store.drop_serial(small) && verify(second, b), "fork: cancel leaves B reusable");
+    store.clear();
+
+    check(store.put(a, id, error, &first), "fork: durable A");
+    const auto before = disk();
+#ifdef __linux__
+    // A real process exit after creating data files, before publication:
+    // no destructor, no rollback, and no in-memory index carried across.
+    store.close();
+    const pid_t child = ::fork();
+    if (child == 0) {
+        SessionWriteOptions interrupted;
+        interrupted.phase = [](const char* phase, uint64_t) {
+            if (std::strcmp(phase, "publish") == 0) ::_exit(43);
+        };
+        if (open()) store.put(b, id, error, nullptr, interrupted);
+        ::_exit(44);
+    }
+    int status = 0;
+    check(child > 0 && ::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 43,
+          "fork: interrupted before publication");
+    check(open() && disk() == before && store.bytes() == before && verify(first, a),
+          "fork: restart reclaims partial append and restores A");
+#endif
+    auto put_branch = [&] {
+        if (!store.put(b, id, error, &second)) return fs::path();
+        const auto branch = store.find(second);
+        if (branch && branch->pages) for (const auto& page : *branch->pages)
+            if (page.owner == second) return store.dir() / page.name();
+        return fs::path();
+    };
+    auto private_page = put_branch();
+    if (private_page.empty()) { check(false, "fork: private page"); return; }
+#ifndef _WIN32
+    // A transient open failure can happen during the scan or later, while
+    // copying a window. Neither failure is evidence of a damaged page.
+    const auto perms = fs::status(private_page).permissions();
+    fs::permissions(private_page, fs::perms::none);
+    const bool denied = !std::ifstream(private_page);
+    fs::permissions(private_page, perms);
+    if (denied) {
+        ConversationSpill::ReadLease replay({2, 1, 5});
+        if (!store.take_serial(second, id, low, streamed, error, &replay)) {
+            check(false, "fork: open for replay");
+            return;
+        }
+        fs::permissions(private_page, fs::perms::none);
+        const auto v = session_kv_parts(streamed.stage_images[0].kv.front(), &stream)[1];
+        check(!v.visit(0, v.size(), [](const uint8_t*, size_t, size_t) { return true; }) &&
+              stream.failed() && !stream.invalid(), "fork: transient replay failure is not corruption");
+        stream.close();
+        replay.cancel();
+        check(!store.take_serial(second, id, low, streamed, error) && !stream.active() && store.find(second),
+              "fork: transient scan failure keeps the branch");
+        if (!fs::exists(private_page)) return;
+        fs::permissions(private_page, perms);
+        check(verify(second, b) && verify(first, a) && disk() == store.bytes(),
+              "fork: retry after page access returns");
+    }
+#endif
+    {
+        std::fstream file(private_page, std::ios::binary | std::ios::in | std::ios::out);
+        file.put('x');
+    }
+    check(!store.take_serial(second, id, limits, streamed, error) && !store.find(second) &&
+          verify(first, a) && disk() == before && store.bytes() == before,
+          "fork: private corrupted page loses B, not A");
+    private_page = put_branch();
+    if (private_page.empty()) { check(false, "fork: page to truncate"); return; }
+    fs::resize_file(private_page, 1);
+    check(!store.take_serial(second, id, limits, streamed, error) && !store.find(second) &&
+          verify(first, a) && disk() == before && store.bytes() == before,
+          "fork: truncated page retires only B");
+    private_page = put_branch();
+    check(!private_page.empty() && fs::remove(private_page) &&
+          !store.take_serial(second, id, low, streamed, error) && !stream.active() && !store.find(second) &&
+          verify(first, a) && disk() == before && store.bytes() == before,
+          "fork: missing page during streamed scan retires only B");
+    private_page = put_branch();
+    check(!private_page.empty() && fs::remove(private_page), "fork: remove page before restart");
+    store.close();
+    check(open() && store.size() == 1 && store.bytes() == before && disk() == before && verify(first, a),
+          "fork: adopt excludes missing page and collects unreferenced files");
+    SessionWriteOptions cancelled;
+    cancelled.phase = [&](const char* phase, uint64_t) {
+        if (std::strcmp(phase, "publish") == 0) store.clear();
+    };
+    check(!store.put(b, id, error, nullptr, cancelled) && !store.size() && !store.bytes() &&
+          !store.budget().reserved && !disk(), "fork: stale write after clear cannot resurrect a branch");
+
+    // An incompatible picture cuts sharing at its start, even where the
+    // synthetic K and V deliberately remain byte-identical.
+    auto short_image = snapshot(4100, 15);
+    auto changed = snapshot(4120, 17);
+    for (auto* s : {&short_image, &short_image.stage_images[0]}) s->live.imgs = {{256, 55}};
+    for (auto* s : {&changed, &changed.stage_images[0]}) s->live.imgs = {{256, 56}};
+    check(store.put(short_image, id, error, &first) && store.put(changed, id, error, &second) &&
+          store.find(second)->page_bytes() == 4 * block && !store.find(second)->reused_bytes() &&
+          verify(first, short_image) && verify(second, changed),
+          "fork: different visual input disallows sharing past its position");
+    store.clear();
+
+    // Legacy SPS1 entries have the full v2 image in a single file.
+    struct Whole : ConversationStateProvider {
+        struct WriteOptions : SessionWriteOptions { uint64_t* observed = nullptr; };
+        static SnapshotPages page_layout(const Image&, const WriteOptions&) { return {}; }
+        static bool write(const std::string& path, const Image& image, const SessionFileIdentity& key,
+                          size_t& bytes, std::string& why, WriteOptions opt, SessionStatus* status) {
+            if (opt.observed) *opt.observed = opt.min_free_bytes;
+            return ConversationStateProvider::write(path, image, key, bytes, why, opt, status);
+        }
+    };
+    store.close();
+    {
+        SnapshotStore<Whole> old;
+        uint64_t observed = 0;
+        Whole::WriteOptions opt;
+        opt.observed = &observed;
+        opt.min_free_bytes = 4096;
+        check(old.open(root, cap, error, nullptr, &id) && old.put(a, id, error, &first, opt),
+              "fork: write old whole-file fixture");
+        auto entry = old.find(first);
+        check(entry && entry->index_bytes && observed == 4096 + entry->index_bytes,
+              "quota: leave room for the manifest as well as the disk floor");
+    }
+    check(open() && store.size() == 1 && !store.find(first)->pages && verify(first, a),
+          "fork: full v2 snapshot remains readable");
+    store.clear();
+
+    // A second full capture needs eviction immediately. An append fits
+    // until the byte comparison discovers that B needs a replacement page.
+    store.close();
+    check(store.open(root, 18u << 20, error, nullptr, &id) && store.put(a, id, error, &first),
+          "quota: seed donor");
+    const auto evicted = store.evicted();
+    auto unrelated = snapshot(8200, 17);
+    unrelated.live.ids.front() = unrelated.stage_images[0].live.ids.front() = 17;
+    const auto conflict = [&](const fs::path& path, const SavedConversation& incoming) {
+        const auto prior = store.evicted();
+        check(!fs::exists(path), "quota: fresh test path");
+        std::ofstream(path) << 'x';
+        check(!store.put(incoming, id, error) && !store.budget().reserved && store.evicted() == prior &&
+              std::ifstream(path).get() == 'x' && verify(first, a), "quota: busy name preserves donor");
+        fs::remove(path);
+    };
+    conflict(store.dir() / ("kv-" + std::to_string(first + 1) + "-0.kv"), unrelated);
+    conflict(store.dir() / ("conv-" + std::to_string(first + 2) + ".meta.tmp"), b);
+    check(store.put(b, id, error, &second) && store.evicted() == evicted + 1 && verify(second, b) &&
+          store.bytes() == disk() && !store.budget().reserved, "quota: replace one page after retry");
+    store.clear();
+
+    // Not even the new tail fits. The first page looks reusable until
+    // comparison, so its fallback name must be checked before eviction.
+    store.close();
+    check(store.open(root, base.bytes + base.index_bytes, error, nullptr, &id) &&
+          store.put(a, id, error, &first) && store.bytes() == store.budget().cap, "quota: exact-fit donor");
+    auto fork = snapshot(8200, 13);
+    fork.kv[0].k.visit(1, 1, [](auto* p, size_t, size_t) { *p = 99; return true; });
+    conflict(store.dir() / ("kv-" + std::to_string(first + 1) + "-0.kv"), fork);
+    check(store.put(fork, id, error, &second) && verify(second, fork) && store.bytes() == disk() &&
+          !store.budget().reserved, "quota: exact-fit private page after retry");
+    store.clear();
+}
 }  // namespace
 
 int main() {
@@ -216,6 +530,7 @@ int main() {
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(std::random_device{}()));
     layouts(root / "layout-test");
+    incremental(root / "incremental");
     {
         // No resident K/V. Size, reserve and publish from borrowed stage
         // sources; reject a failed second stage without losing accounting.

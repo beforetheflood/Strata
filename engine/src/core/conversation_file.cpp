@@ -34,6 +34,9 @@
 #include <process.h>
 #else
 #include <fcntl.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/types.h>
@@ -95,10 +98,32 @@ struct AlignedFree { void operator()(uint8_t* p) const { _aligned_free(p); } };
 using Aligned = std::unique_ptr<uint8_t, AlignedFree>;
 Aligned aligned_block() { return Aligned(static_cast<uint8_t*>(_aligned_malloc(kBlock, kAlign))); }
 #else
-struct AlignedFree { void operator()(uint8_t* p) const { std::free(p); } };
+struct AlignedFree {
+#ifdef __linux__
+    bool mapped = false;
+#endif
+    void operator()(uint8_t* p) const {
+#ifdef __linux__
+        if (mapped) { ::munmap(p, kBlock); return; }
+#endif
+        std::free(p);
+    }
+};
 using Aligned = std::unique_ptr<uint8_t, AlignedFree>;
 Aligned aligned_block() { return Aligned(static_cast<uint8_t*>(std::aligned_alloc(kAlign, kBlock))); }
 #endif
+
+Aligned read_block([[maybe_unused]] bool split) {
+#ifdef __linux__
+    // A refused restore can strand a 16 MiB heap block that the streaming
+    // retry cannot reuse. Release its address space along with the reader.
+    if (split) {
+        void* p = ::mmap(nullptr, kBlock, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p != MAP_FAILED) return Aligned(static_cast<uint8_t*>(p), AlignedFree{true});
+    }
+#endif
+    return aligned_block();
+}
 
 uint64_t random64() {
     std::random_device rd;
@@ -187,7 +212,12 @@ public:
         if (!wide(path, w)) { refused_ = true; error_ = "the path is not valid UTF-8"; return false; }
         h_ = CreateFileW(w.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
                          FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h_ == INVALID_HANDLE_VALUE) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
+        if (h_ == INVALID_HANDLE_VALUE) {
+            const DWORD code = GetLastError();
+            missing_ = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+            kind_ = win_kind(code); error_ = last_error(code);
+            return false;
+        }
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(h_, &info)) { { const DWORD c_ = GetLastError(); kind_ = win_kind(c_); error_ = last_error(c_); } return false; }
         if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) { refused_ = true; error_ = "a link or reparse point, not a file"; return false; }
@@ -375,6 +405,7 @@ public:
     bool open_session(const std::string& path, uint64_t& size) {
         fd_ = ::open(path.c_str(), O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);   // NONBLOCK: a FIFO cannot hang
         if (fd_ < 0) {
+            missing_ = errno == ENOENT;
             refused_ = errno == ELOOP;
             kind_ = errno_kind(errno);
             error_ = errno == ELOOP ? std::string("a symbolic link, not a file") : std::string(std::strerror(errno));
@@ -549,9 +580,27 @@ bool free_space(const std::string& path, uint64_t& out) {
 }
 #endif
 
+// Preserve the codec's UTF-8 spelling, including a Windows drive or UNC prefix.
+std::string page_dir(const std::string& path) {
+#ifdef _WIN32
+    return path.substr(0, path.find_last_of("/\\") + 1);
+#else
+    return path.substr(0, path.rfind('/') + 1);
+#endif
+}
+
 class FileSink {
 public:
     explicit FileSink(RawFile& f) : buf_(aligned_block()), f_(f) {}
+    void pages(SnapshotPageWriter& writer, const std::string& path, bool durable, uint64_t spare, uint64_t due) {
+        writer_ = &writer;
+        dir_ = page_dir(path);
+        durable_ = durable;
+        spare_ = spare;
+        due_ = due;
+        // Divide the existing block, not another full buffer per layer.
+        inline_block_ = kBlock - 2 * SnapshotPage::max_bytes;
+    }
     bool ok() const { return buf_ != nullptr; }
     std::string error() const {
         if (!buf_) return "out of memory for the write buffer";
@@ -559,8 +608,35 @@ public:
     }
     SessionError kind() const { return buf_ ? (fault_ ? fault_kind_ : f_.kind()) : SessionError::memory; }
     // room in the block for in-place production (avoids a staging copy)
-    uint8_t* span(size_t& room) { room = kBlock - used_; return buf_.get() + used_; }
-    bool commit(size_t n) { used_ += n; total_ += n; return used_ < kBlock || drain(); }
+    uint8_t* span(size_t& room) {
+        room = inline_block_ - used_;
+        if (writer_ && next_ < writer_->pages.size()) {
+            const auto& page = writer_->pages[next_];
+            if (total_ >= page.offset) {
+                room = size_t(page.bytes - (total_ - page.offset));
+                return buf_.get() + inline_block_ + (total_ - page.offset);
+            }
+            room = std::min(room, size_t(page.offset - total_));
+        }
+        return buf_.get() + used_;
+    }
+    bool commit(size_t n) {
+        if (writer_ && next_ < writer_->pages.size()) {
+            auto& page = writer_->pages[next_];
+            if (total_ >= page.offset) {
+                total_ += n;
+                if (total_ != page.offset + page.bytes) return true;
+                if (!save_page(page)) return false;
+                skipped_ += page.bytes;
+                ++next_;
+                if (progress) (*progress)(total_, expected);
+                return true;
+            }
+        }
+        used_ += n;
+        total_ += n;
+        return used_ < inline_block_ || drain();
+    }
     bool write(const void* p, size_t n) {
         const uint8_t* s = static_cast<const uint8_t*>(p);
         while (n) {
@@ -582,7 +658,7 @@ public:
         std::memset(buf_.get() + used_, 0, padded - used_);
         bool ok = f_.write_all(buf_.get(), padded);
         if (ok && used_ && progress) (*progress)(total_, expected);   // the last, partial block
-        ok = ok && (padded == used_ || f_.truncate(total_));
+        ok = ok && (padded == used_ || f_.truncate(total_ - skipped_));
         if (ok && durable && phase) phase("flush", total_);
         if (ok && durable && flush_fault) { fail_with(flush_fault); ok = false; }
         ok = ok && (!durable || f_.sync());
@@ -595,11 +671,57 @@ public:
     std::function<bool()> cancelled;
     int write_fault = 0, flush_fault = 0;   // tests: errno values injected at the first block write / the file flush
 private:
+    bool save_page(SnapshotPage& page) {
+        if (cancelled && cancelled()) { fail_with(ECANCELED); return false; }
+        if (write_fault) { fail_with(write_fault); return false; }
+        const auto* data = buf_.get() + inline_block_;
+        if (page.owner != writer_->serial) {
+            RawFile old;
+            uint64_t size = 0;
+            auto* other = buf_.get() + inline_block_ + SnapshotPage::max_bytes;
+            if (old.open_session(dir_ + page.name(), size) && size == page.bytes &&
+                old.read_at(0, other, size_t(size)) && !std::memcmp(data, other, size_t(size))) return true;
+            old.close();
+            // An earlier replacement may already have evicted a file. Credit
+            // only actual free space, before asking the LRU for another page.
+            if (page.bytes > spare_ && next_) {
+                uint64_t avail;
+                if (free_space(dir_ + page.name(), avail) && avail > due_) spare_ = avail - due_;
+            }
+            if (page.bytes > spare_ || !writer_->replace(next_)) { fail_with(ENOSPC); return false; }
+            spare_ -= page.bytes;
+        } else {
+            due_ -= page.bytes;
+        }
+        // These names are private until the sidecar commit. An exclusive
+        // create and a file flush suffice: the session rename syncs the dir.
+        RawFile block;
+#ifdef _WIN32
+        std::wstring path;
+        if (!wide(dir_ + page.name(), path) || !block.create_new(path)) {
+#else
+        if (!block.create_new(AT_FDCWD, dir_ + page.name())) {
+#endif
+            fail_with(block.kind() == SessionError::storage ? ENOSPC : EIO);
+            return false;
+        }
+        page.created = true;
+        if (block.write_all(data, size_t(page.bytes)) && (!durable_ || block.sync()) && block.close()) return true;
+        fail_with(block.kind() == SessionError::storage ? ENOSPC : EIO);
+        return false;
+    }
+    SnapshotPageWriter* writer_ = nullptr;
+    std::string dir_;
+    size_t next_ = 0, inline_block_ = kBlock;
+    uint64_t skipped_ = 0, spare_ = 0;
+    uint64_t due_ = 0;   // disk floor plus unflushed bytes charged at preflight
+    bool durable_ = false;
     void fail_with(int e) { fault_ = true; fault_kind_ = errno_kind(e); fault_msg_ = std::strerror(e); }
     bool drain() {
         if (cancelled && cancelled()) { fail_with(ECANCELED); return false; }
         if (write_fault) { fail_with(write_fault); return false; }
         if (!f_.write_all(buf_.get(), used_)) return false;
+        if (writer_) due_ -= used_;
         used_ = 0;
         if (progress) (*progress)(total_, expected);
         return true;
@@ -613,12 +735,89 @@ private:
     uint64_t total_ = 0;
 };
 
+// Present the original v2 byte stream to both the checked parser and
+// the replay pass. Open at most one page file at a time. The store lease
+// holds every referenced page until the device restore has completed.
+class SessionInput {
+public:
+    bool open(const std::string& path, uint64_t& size, std::shared_ptr<const SnapshotPages> pages) {
+        if (!base_.open_session(path, size)) return false;
+        if (!pages || pages->empty()) return true;
+        pages_ = std::move(pages);
+        dir_ = page_dir(path);
+        uint64_t end = 0, skip = 0;
+        for (const auto& page : *pages_) {
+            if (page.offset < end || page.offset > size || !page.bytes || page.bytes > SnapshotPage::max_bytes ||
+                page.skipped != skip || UINT64_MAX - size < page.bytes) return bad_map();
+            skip += page.bytes;
+            size += page.bytes;
+            end = page.offset + page.bytes;
+        }
+        size_ = size;
+        return true;
+    }
+    bool direct() const { return !pages_ && base_.direct(); }
+    bool refused() const { return page_error_ == SessionError::invalid || base_.refused(); }
+    SessionError kind() const { return page_error_ == SessionError::none ? base_.kind() : page_error_; }
+    std::string error() const { return page_error_ == SessionError::none ? base_.error() : page_message_; }
+    long long read_some(uint8_t* dst, size_t n) {
+        if (!pages_) return base_.read_some(dst, n);
+        n = size_t(std::min<uint64_t>(n, size_ - cursor_));
+        if (!read_at(cursor_, dst, n)) return -1;
+        cursor_ += n;
+        return (long long)n;
+    }
+    bool read_at(uint64_t at, uint8_t* dst, size_t n) {
+        if (!pages_) return base_.read_at(at, dst, n);
+        auto it = std::lower_bound(pages_->begin(), pages_->end(), at,
+            [](const SnapshotPage& p, uint64_t x) { return p.offset + p.bytes <= x; });
+        while (n) {
+            size_t step = n;
+            if (it == pages_->end() || at < it->offset) {
+                const uint64_t skip = it == pages_->end() ? pages_->back().skipped + pages_->back().bytes : it->skipped;
+                if (it != pages_->end()) step = size_t(std::min<uint64_t>(step, it->offset - at));
+                if (!base_.read_at(at - skip, dst, step)) return false;
+            } else {
+                RawFile file;
+                uint64_t size = 0;
+                step = size_t(std::min<uint64_t>(step, it->offset + it->bytes - at));
+                if (!file.open_session(dir_ + it->name(), size)) return page_failure(file);
+                if (size != it->bytes) return bad_map();
+                if (!file.read_at(at - it->offset, dst, step)) return page_failure(file);
+                ++it;
+            }
+            dst += step;
+            at += step;
+            n -= step;
+        }
+        return true;
+    }
+private:
+    bool bad_map() {
+        page_error_ = SessionError::invalid;
+        page_message_ = "missing or invalid snapshot page";
+        return false;
+    }
+    bool page_failure(const RawFile& file) {
+        // Only a proven bad page should retire the snapshot that references it.
+        if (file.missing() || file.refused()) return bad_map();
+        page_error_ = file.kind();
+        page_message_ = file.error();
+        return false;
+    }
+    RawFile base_;
+    std::shared_ptr<const SnapshotPages> pages_;
+    std::string dir_;
+    uint64_t cursor_ = 0, size_ = 0;
+    SessionError page_error_ = SessionError::none;
+    std::string page_message_;
+};
 } // namespace
 
 struct SessionReadStream::Data {
     struct Range { uint64_t at; size_t bytes; };
     std::unordered_map<const ConversationBuffer*, Range> ranges;
-    std::unique_ptr<RawFile> file;
+    std::unique_ptr<SessionInput> file;
     Aligned buffer;
     size_t block = 0, cached = SIZE_MAX;
     uint64_t size = 0, left = 0;
@@ -663,6 +862,7 @@ const uint8_t* SessionReadStream::window(const ConversationBuffer& part, size_t 
         const uint64_t start = pos - within;
         const size_t n = size_t(std::min<uint64_t>(d.block, d.size - start));
         if (!d.file->read_at(start, d.buffer.get(), n)) {
+            d.corrupt = d.file->refused();
             d.fault = "split K/V read failed";
             return nullptr;
         }
@@ -684,8 +884,9 @@ class FileSource {
 public:
     // Two aligned halves of the existing block, not a second allocation on
     // top of the peak that was admitted. The header is always synchronous.
-    explicit FileSource(RawFile& f, bool pipeline)
-        : buf_(aligned_block()), f_(f), block_(pipeline ? kBlock / 2 : kBlock), data_(buf_.get()) {}
+    FileSource(SessionInput& f, bool pipeline, uint8_t* probe)
+        : buf_(probe ? Aligned{} : read_block(pipeline)), f_(f), block_(pipeline ? kBlock / 2 : kBlock),
+          data_(probe ? probe : buf_.get()) {}
     ~FileSource() { join(); }
     void join() {
         if (!ahead_) return;
@@ -727,9 +928,24 @@ public:
             ahead_.reset();
         }
     }
-    bool ok() const { return buf_ != nullptr; }
-    std::string error() const { return buf_ ? f_.error() : std::string("out of memory for the read buffer"); }
-    SessionError kind() const { return buf_ ? f_.kind() : SessionError::memory; }
+    // A streaming caller must verify the header before admission, but cannot
+    // afford a whole block until then. Keep the aligned probe as the start
+    // of block zero so the disk, progress and second-pass hashes agree.
+    bool admitted() {
+        if (buf_) return true;
+        const auto* prefix = data_;
+        buf_ = read_block(block_ != kBlock);
+        data_ = buf_.get();
+        if (!data_) return false;
+        std::memcpy(data_, prefix, have_);
+        if (have_ < expected) have_ = fetch(data_, have_);
+        total_ = have_;
+        if (progress && total_) (*progress)(total_, expected);
+        return have_ >= at_;
+    }
+    bool ok() const { return data_ != nullptr; }
+    std::string error() const { return data_ ? f_.error() : std::string("out of memory for the read buffer"); }
+    SessionError kind() const { return data_ ? f_.kind() : SessionError::memory; }
     bool read(void* p, size_t n) {
         uint8_t* d = static_cast<uint8_t*>(p);
         while (n) {
@@ -743,10 +959,10 @@ public:
     std::optional<Ticker> progress;
     uint64_t expected = 0;
 private:
-    size_t fetch(uint8_t* dst) {
-        size_t n = 0;
-        while (n < block_) {
-            const long long r = f_.read_some(dst + n, block_ - n);
+    size_t fetch(uint8_t* dst, size_t n = 0) {
+        const size_t end = buf_ ? block_ : kAlign;
+        while (n < end) {
+            const long long r = f_.read_some(dst + n, end - n);
             if (r < 0) return 0;
             if (r == 0) break;
             n += (size_t) r;
@@ -783,7 +999,7 @@ private:
     SessionReadStream::Data* scan_ = nullptr;
     const std::function<bool()>* stop_ = nullptr;
     bool fill() {
-        if (stop_ && *stop_ && (*stop_)()) return false;
+        if (stop_ && *stop_ && (*stop_)()) { join(); return false; }
         at_ = 0;
         if (ahead_) {
             if (total_ >= expected || have_ < block_) return false;
@@ -803,11 +1019,11 @@ private:
         const uint64_t before = total_;
         total_ += have_;
         if (scan_ && have_) scan_->hashes.push_back(session_hash64(data_, have_, 0));
-        if (progress && total_ > before) (*progress)(total_, expected);
+        if (buf_ && progress && total_ > before) (*progress)(total_, expected);
         return have_ > 0;
     }
     Aligned buf_;
-    RawFile& f_;
+    SessionInput& f_;
     const size_t block_;
     uint8_t* data_;
     std::optional<Ahead> ahead_;
@@ -821,6 +1037,8 @@ struct Out {
     SessionHasher* hash = nullptr;
     uint64_t n = 0;
     bool ok = true, overflow = false;
+    SnapshotPages* pages = nullptr;       // sizing pass only
+    uint64_t origin = kHeader, part_id = 0;
     void count(uint64_t c) {
         if (c > UINT64_MAX - n) { overflow = true; ok = false; return; }
         n += c;
@@ -834,14 +1052,30 @@ struct Out {
     void u64(uint64_t v) { raw(&v, 8); }
     void i64(int64_t v) { raw(&v, 8); }
     template<class T> void vec(const std::vector<T>& v) { u64(v.size()); raw(v.data(), v.size() * sizeof(T)); }
-    void buffer(const ConversationBuffer& b) {
+    // Keep partial groups, wrapped rings and the moving index row inline.
+    // A group spans whole native pages; its logical offset can change when
+    // checkpoint lengths change, but its part and token boundary do not.
+    void plan(size_t bytes, int64_t cells, int64_t page, size_t tokens) {
+        const uint64_t part = ++part_id;
+        if (!pages || !bytes || cells <= 0 || page <= 0 || cells < int64_t(tokens) ||
+            cells % page || bytes % cells) return;
+        const uint64_t stride = bytes / cells;
+        const uint64_t step = SnapshotPage::max_bytes / stride / page * page;
+        if (!step || step > tokens) return;
+        const uint64_t group = step * stride;
+        for (uint64_t t = step; t <= tokens; t += step)
+            pages->push_back({origin + n + (t - step) * stride, group, part, t});
+    }
+    void buffer(const ConversationBuffer& b, const ConversationKv& k, size_t tokens) {
         u64(b.size());
+        plan(b.size(), k.cells, k.page_size, tokens);
         b.visit(0, b.size(), [&](const uint8_t* p, size_t c, size_t) { raw(p, c); return ok; });
     }
     // a K/V part pulled from its owner straight into the file block (sizing pass: counted, never read)
-    void source(const SessionKvSource& s, size_t part) {
+    void source(const SessionKvSource& s, size_t part, size_t tokens) {
         const size_t size = s.sizes[part];
         u64(size);
+        plan(size, s.cells, s.page_size, part < 4 ? tokens : 0);
         if (!f) { count(size); return; }
         for (size_t at = 0; at < size && ok;) {
             size_t room = 0;
@@ -889,7 +1123,7 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
         o.u64(sources->size());
         for (const auto& k : *sources) {
             put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-            for (size_t part = 0; part < 5; ++part) o.source(k, part);
+            for (size_t part = 0; part < 5; ++part) o.source(k, part, s.live.ids.size());
         }
 #ifdef STRATA_WITH_LOOP
         if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -899,7 +1133,9 @@ void put_payload(Out& o, const SavedConversation& s, const std::vector<SessionKv
     o.u64(s.kv.size());
     for (const auto& k : s.kv) {
         put_kv_header(o, k.format, k.cells, k.heads, k.head_dim, k.page_size, k.pooled_rows, k.idx_dim);
-        o.buffer(k.k); o.buffer(k.v); o.buffer(k.k_scale); o.buffer(k.v_scale); o.buffer(k.pooled);
+        const auto n = s.live.ids.size();
+        o.buffer(k.k, k, n); o.buffer(k.v, k, n);
+        o.buffer(k.k_scale, k, n); o.buffer(k.v_scale, k, n); o.buffer(k.pooled, k, 0);
     }
 #ifdef STRATA_WITH_LOOP
     if (s.loop_key != 0) { o.u64(kLoopKeyMagic); o.u64(s.loop_key); }
@@ -956,7 +1192,7 @@ struct In {
             if (!charge(1, sizeof(SessionReadStream::Data::Range) + 64)) return false;
             stream->ranges.emplace(&b, SessionReadStream::Data::Range{f->position(), size_t(n)});
             if (!f->hash_part(hash, size_t(n))) {
-                kind = SessionError::io;
+                kind = f->kind();
                 return fail("split K/V scan interrupted: " + f->error());
             }
             left -= n;
@@ -1386,8 +1622,12 @@ void put_stages(Out& o, const SavedConversation& root, const SessionStageSources
     for (size_t i = 0; o.ok && i <= root.stage_images.size(); ++i) {
         const auto& part = i ? root.stage_images[i - 1] : root;
         Out size;
+        size.pages = o.pages;
+        size.origin = o.origin + o.n + kFrameBytes - sizeof(uint64_t);
+        size.part_id = o.part_id;
         const auto* layers = sources ? &(*sources)[i] : nullptr;
         put_payload(size, part, layers);
+        o.part_id = size.part_id;
         if (size.overflow) { o.overflow = true; o.ok = false; return; }
         o.u64(i);
         char arch[kArchBytes]{};
@@ -1492,16 +1732,30 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
     st.error = SessionError::io;
+    uint64_t physical = total, spare = UINT64_MAX;
+    if (opt.page_writer) {
+        uint64_t end = kHeader;
+        for (const auto& page : opt.page_writer->pages) {
+            if (page.offset < end || page.offset > total - kTrailer || !page.bytes ||
+                page.bytes > SnapshotPage::max_bytes || page.bytes > total - kTrailer - page.offset) {
+                error = "session file: invalid write map";
+                return false;
+            }
+            end = page.offset + page.bytes;
+            if (page.owner != opt.page_writer->serial) physical -= page.bytes;
+        }
+    }
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
         if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
-        if (avail < total || avail - total < opt.min_free_bytes) {
+        if (avail < physical || avail - physical < opt.min_free_bytes) {
             st.error = SessionError::storage;
-            error = "session file: not enough disk space (" + std::to_string(total >> 20) + " MiB plus a reserve of " +
+            error = "session file: not enough disk space (" + std::to_string(physical >> 20) + " MiB plus a reserve of " +
                     std::to_string(opt.min_free_bytes >> 20) + " MiB needed, " + std::to_string(avail >> 20) +
                     " MiB free)";
             return false;
         }
+        spare = avail - physical - opt.min_free_bytes;
     }
     Publisher pub(st);
     if (!pub.open(path, error)) { st.error = pub.kind(); return false; }
@@ -1512,6 +1766,7 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
         return false;
     }
     FileSink f(raw);
+    if (opt.page_writer) f.pages(*opt.page_writer, path, opt.durable, spare, physical + opt.min_free_bytes);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     if (opt.progress) f.progress.emplace(opt.progress);
     f.phase = opt.phase;
@@ -1694,12 +1949,28 @@ void SessionKvSource::reuse_prefix(const ConversationKv& retained, int64_t uncha
     };
 }
 
+uint64_t session_source_file_size(const SavedConversation& meta, const std::vector<SessionKvSource>& kv) {
+    if (!meta.stage_images.empty() || !meta.kv.empty()) return UINT64_MAX;
+    Out out;
+    put_payload(out, meta, &kv);
+    return out.overflow ? UINT64_MAX : sat_add(out.n, kHeader + kTrailer);
+}
+
 uint64_t session_file_size(const SavedConversation& image, const SessionWriteOptions& options) {
     if (options.split_kv && !valid_sources(image, *options.split_kv)) return UINT64_MAX;
     Out out;
     if (image.stage_images.empty()) put_payload(out, image);
     else put_stages(out, image, options.split_kv);
     return out.overflow ? UINT64_MAX : sat_add(out.n, kHeader + kTrailer);
+}
+
+SnapshotPages session_page_layout(const SavedConversation& image, const SessionWriteOptions& options) {
+    SnapshotPages pages;
+    if (image.stage_images.empty()) return pages;
+    Out out;
+    out.pages = &pages;
+    put_stages(out, image, options.split_kv);
+    return pages;
 }
 
 bool session_file_write(const std::string& path, const SavedConversation& image, const SessionFileIdentity& id,
@@ -1719,11 +1990,11 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
     }
     st = {};
     st.error = SessionError::invalid;   // every refusal below, unless the step says otherwise
-    RawFile local;
-    auto owned = limits.stream ? std::make_unique<RawFile>() : nullptr;
-    RawFile& raw = owned ? *owned : local;
+    SessionInput local;
+    auto owned = limits.stream ? std::make_unique<SessionInput>() : nullptr;
+    SessionInput& raw = owned ? *owned : local;
     uint64_t size = 0;
-    if (!raw.open_session(path, size)) {
+    if (!raw.open(path, size, limits.pages)) {
         st.error = raw.refused() ? SessionError::invalid : raw.kind();
         error = "session file: " + path + ": " + raw.error();
         return false;
@@ -1736,7 +2007,9 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
         return false;
     }
     // The worker only fills the other half. The reader reports progress after each handoff.
-    FileSource f(raw, !limits.stage_limits.empty() && size > kBlock);
+    alignas(kAlign) uint8_t probe[kAlign];
+    static_assert(kHeader <= kAlign);
+    FileSource f(raw, !limits.stage_limits.empty() && size > kBlock, limits.stream && limits.admit ? probe : nullptr);
     if (!f.ok()) { st.error = SessionError::memory; error = "session file: " + f.error(); return false; }
     // installed before the first block (the header's) is read: every block reports, the first one included
     if (limits.progress) f.progress.emplace(limits.progress);
@@ -1766,7 +2039,7 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
         std::string why;
         if (!limits.admit(session_read_peak_bytes(size), why)) {
             st.error = SessionError::memory;
-            if (version != kSplitVersion || !limits.stream || !limits.stream->budget) {
+            if (!limits.stream || !limits.stream->budget) {
                 error = "session file: " + why;
                 return false;
             }
@@ -1781,10 +2054,11 @@ bool read_impl(const std::string& path, const SessionFileIdentity& id, SavedConv
             }
             stream->hashes.reserve(size_t(blocks));
             stream->progress = limits.progress;
-            f.scan(*stream, limits.stream->cancelled);
             st.error = SessionError::invalid;
         }
     }
+    if (!f.admitted()) { st.error = f.kind(); error = "session file: first block: " + f.error(); return false; }
+    if (stream) f.scan(*stream, limits.stream->cancelled);
     f.prefetch();
     SavedConversation parsed;
     In in{&f, SessionHasher(0), payload, error, limits};
