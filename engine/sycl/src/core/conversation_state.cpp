@@ -204,7 +204,8 @@ bool conversation_checkpoint_restore(const ConversationCheckpoint& c, SessionSta
 }
 
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& ss,
-                                 const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error) {
+                                 const ModelGeometry& g, const QsaState* draft, size_t& bytes, std::string& error,
+                                 SessionSaveLive* stream) {
     bytes = 0;
     if (!view_validate(view, ss, g, error)) return false;
     ConversationStateSizes z;
@@ -221,6 +222,14 @@ bool conversation_snapshot_bytes(const ConversationView& view, const SessionStat
         if (!add(bytes, n)) return fail(error, "snapshot byte count overflow");
     for (const auto& c : view.checkpoints)
         if (!metadata_bytes(c, bytes)) return fail(error, "checkpoint byte count overflow");
+    if (stream) {
+        // All checkpoint copies and the live state remain resident through publication.
+        const uint64_t metadata = bytes - layers;
+        if (metadata > UINT64_MAX - stream->state_bytes || qsa + (draft ? 1 : 0) > UINT64_MAX - stream->kv_layers)
+            return fail(error, "split capture byte count overflow");
+        stream->state_bytes += metadata;
+        stream->kv_layers += qsa + (draft ? 1 : 0);
+    }
     const int64_t upto = (int64_t) view.ids.size(); // view_validate bounds this by signed max_cells
     for (uint64_t i = 0; i < qsa + (draft ? 1 : 0); ++i) {
         const auto& st = i == qsa ? *draft : owned(ss, (size_t) i);

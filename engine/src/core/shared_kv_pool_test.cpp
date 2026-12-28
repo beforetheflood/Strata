@@ -18,6 +18,18 @@ void check(bool ok, const char* what) {
 }  // namespace
 
 int main() {
+    {
+        const int32_t map[] = {3, 0, 1, 5, -1};
+        std::vector<size_t> spans;
+        auto emit = [&](size_t at, size_t n) { spans.push_back(at); spans.push_back(n); return true; };
+        check(shared_kv_read_range(map, 5, 6, 8, 5, 21, emit) &&
+              spans == std::vector<size_t>{29, 3, 0, 16, 40, 2}, "partial and reordered streaming pages");
+        check(!shared_kv_read_range(map, 5, 6, 8, 31, 2, emit), "reject a hole across a block boundary");
+        check(!shared_kv_read_range(map, 4, 5, 8, 24, 1, emit), "reject physical overrun");
+        check(!shared_kv_read_range(map, 3, 6, 8, 24, 1, emit), "reject logical overrun");
+        check(!shared_kv_read_range(map, 4, 6, 8, 0, 9, [](size_t, size_t) { return false; }),
+              "propagate source failure");
+    }
     std::printf("shared_kv_pool_test\n");
     // A declined co-read may leave pinned page-table uploads on multiple stages.
     for (int fault : {-1, 0, 1, 2}) {

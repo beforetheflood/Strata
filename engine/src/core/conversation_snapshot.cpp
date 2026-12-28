@@ -1,4 +1,5 @@
 #include "strata/core/conversation_snapshot.hpp"
+#include "strata/core/conversation_source.hpp"
 #include "strata/kernels/e12_decode_contract.hpp"
 #include "strata/kernels/kv_q4.hpp"
 #include "strata/kernels/kv_fp8.hpp"
@@ -1259,8 +1260,33 @@ bool conversation_kv_source(SessionKvSource& out, const QsaState& st, const Mode
     const auto src = pools(st);
     const auto sizes = s.sizes;
     auto why = std::make_shared<std::string>();
-    s.read = [src, sizes, why](size_t part, size_t offset, void* dst, size_t n) {
+    const int64_t pages = l.cells / l.page_size;
+    int64_t mapped = pages;
+    const uint8_t* idx = nullptr;
+    if (st.shared_kv) {
+        const auto& b = *st.shared_kv;
+        if (!b.arena || !b.host_page_table || pages > b.max_pages) {
+            error = "missing shared K/V page table";
+            return false;
+        }
+        if (!index) {
+            const auto cells = shared_kv_mapped_prefix_cells(b, upto);
+            if (upto - cells > 16) { error = "shared_kv_pool: unmapped draft KV pages"; return false; }
+            mapped = std::min(pages, cells > 0 ? (cells + l.page_size - 1) / l.page_size : int64_t(0));
+        }
+        if (st.idx_pooled_shared && l.pooled) {
+            idx = reinterpret_cast<const uint8_t*>(b.arena->layer_idx_pooled_ptr(st.shared_kv_layer_idx));
+            if (!idx || b.arena->idx_page_bytes != size_t(g.idx_key_dim) * sizeof(float)) {
+                error = "invalid pooled K/V index";
+                return false;
+            }
+        }
+    }
+    s.read = [src, sizes, why, &st, pages, mapped, idx](size_t part, size_t offset, void* dst, size_t n) {
         if (part >= 5 || offset > sizes[part] || n > sizes[part] - offset) { *why = "K/V read out of range"; return false; }
+        if (st.shared_kv && (part < 4 || idx))
+            return conversation_detail::read_shared_kv(st, pages, mapped, idx, part, sizes[part],
+                                                       offset, dst, n, transfer, *why);
         return transfer(dst, src[part] ? static_cast<const uint8_t*>(src[part]) + offset : nullptr, n, *why);
     };
     s.error = [why] { return *why; };

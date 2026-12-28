@@ -229,8 +229,10 @@ ConversationRestore conversation_snapshot_restore_prefix(const SavedConversation
 // only).  A layer split's later stages park this way; the draft ring is saved once, with the first stage's image.
 // An image is validated and restored with the same kind of call it was saved with (a K/V layer count mismatch is
 // rejected as invalid).
+// If provided, accumulate just the non-K/V capture and source directory for a streamed split.
 bool conversation_snapshot_bytes(const ConversationView& view, const SessionState& session, const ModelGeometry& g,
-                                 const QsaState* draft, size_t& bytes, std::string& error);
+                                 const QsaState* draft, size_t& bytes, std::string& error,
+                                 SessionSaveLive* stream = nullptr);
 bool conversation_snapshot_capture_bytes(const ConversationKvReuse& reuse, const ConversationView& view,
                                          const SessionState& session, const ModelGeometry& g, const QsaState* draft,
                                          size_t& bytes, std::string& error);

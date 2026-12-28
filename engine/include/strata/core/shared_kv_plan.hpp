@@ -261,6 +261,29 @@ inline bool shared_kv_coalesce_runs(const int32_t* host_pt, int64_t n_pages,
     return true;
 }
 
+// A file block may start/end inside a page. Visit only this range; never
+// materialize a full table of runs for every block of every captured layer.
+template<class Copy>
+inline bool shared_kv_read_range(const int32_t* table, int64_t logical, int64_t physical,
+                                 size_t page_bytes, size_t offset, size_t bytes, Copy copy) {
+    if (!table || !page_bytes || logical < 0 || physical < 0 ||
+        uint64_t(physical) > SIZE_MAX / page_bytes || bytes > SIZE_MAX - offset) return false;
+    while (bytes) {
+        const size_t p = offset / page_bytes, skip = offset % page_bytes;
+        if (p >= uint64_t(logical) || table[p] < 0 || table[p] >= physical) return false;
+        const size_t first = size_t(table[p]);
+        size_t n = std::min(bytes, page_bytes - skip);
+        for (size_t next = p + 1; n < bytes && next < uint64_t(logical); ++next) {
+            if (table[next] < 0 || table[next] >= physical || size_t(table[next]) != first + next - p) break;
+            n += std::min(bytes - n, page_bytes);
+        }
+        if (!copy(first * page_bytes + skip, n)) return false;
+        offset += n;
+        bytes -= n;
+    }
+    return true;
+}
+
 /// Coalesce contiguous src/dst runs where both physical indices advance by +1 (for D2D clone).
 inline void shared_kv_coalesce_copy_runs(const std::vector<int32_t>& src, const std::vector<int32_t>& dst,
                                          std::vector<SharedKvCopyRun>& runs) {
