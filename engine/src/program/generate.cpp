@@ -18830,6 +18830,8 @@ int main(int argc, char** argv) {
         // On the serve thread: require a complete layout and a useful round trip
         // and the model's identity is known (it is fingerprinted once, here, never on the writer thread).
         const std::atomic<bool>* split_stop = nullptr;
+        // Layer split, at a graceful stop: when its SSD writes end, also one in flight (steady clock, ns; 0: not stopping)
+        std::atomic<int64_t> split_write_until{0};
         auto spill_ready = [&](const strata::core::SavedConversation& img, const char* why, uint64_t streamed_bytes = 0) -> bool {
             if (!spill.enabled() || !StateProvider::can_spill(img, stages.size() + 1, split_spill && use_df2))
                 return false;
@@ -18897,10 +18899,12 @@ int main(int argc, char** argv) {
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
                 strata::core::SessionWriteOptions wopts;
-                if (sources) {
-                    wopts.split_kv = sources;
-                    wopts.cancelled = [split_stop] { return split_stop && split_stop->load(); };
-                }
+                wopts.split_kv = sources;
+                if (split_spill)   // (at the stop only the time counts: a client's STOP before the QUIT does not end the save)
+                    wopts.cancelled = [&split_write_until, stop = sources ? split_stop : nullptr] {
+                        const int64_t until = split_write_until.load(std::memory_order_acquire);
+                        return until ? Clock::now().time_since_epoch() >= std::chrono::nanoseconds(until) : stop && stop->load();
+                    };
                 wopts.min_free_bytes = (uint64_t) std::max<int64_t>(o.session_min_free_mib, 0) << 20;   // every write, not only the start's cap
                 const char* prev_where = foreground ? strata::core::progress().where.load(std::memory_order_relaxed) : nullptr;
                 wopts.progress = [&](uint64_t done, uint64_t) {
@@ -19014,13 +19018,13 @@ int main(int argc, char** argv) {
         // --conversation-spill-persist: write the parked conversations the SSD tier lacks
         // between requests (--conversation-spill-idle-s) and at a graceful stop, so a restart finds them (an eviction alone missed
         // every conversation still parked in RAM).  One per call
-        // (`why`: idle, stop); false: none left.  Runs on this thread only, between requests.
+        // (`why`: idle, stop); false: none left.  Runs on this thread only, between requests.  A layer split writes at the stop only.
         std::function<bool(const char*)> spill_persist_one;
         // --conversation-spill-persist: a snapshot the RAM tier cannot take (larger than its budget, or physical RAM short) is written here at once
         // instead of being dropped; true when it is on the SSD tier
         std::function<bool(const strata::core::SavedConversation&)> spill_direct;
         strata::core::SessionError spill_direct_kind = strata::core::SessionError::none;   // why its last write failed
-        if (!split_spill && spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
+        if (spill.enabled() && spill.persistent() && o.conversation_spill_idle_s >= 0) {
             spill_direct = [&](const strata::core::SavedConversation& img) -> bool {
                 if (!spill_ready(img, "direct")) return false;
                 if (!spill_join(img)) {
@@ -19420,7 +19424,7 @@ int main(int argc, char** argv) {
                 }
                 // physical RAM is short for parking, but the snapshot can still go to the persistent SSD tier: it is held
                 // only for the write, so it needs only a small floor (512 MiB), not the parking floor
-                if (!fits && !disk_only && spill_direct) {
+                if (!fits && !disk_only && n_st == 0 && spill_direct) {
                     const int64_t disk_floor_mib = std::min<int64_t>(o.conversation_cache_min_free_mib, 512);
                     mem = strata::core::sample_host_memory();
                     if (strata::core::conversation_memory_admit(mem ? std::optional<uint64_t>(mem->available) : std::nullopt,
@@ -19439,7 +19443,7 @@ int main(int argc, char** argv) {
                     stream = direct_fits || strata::core::conversation_memory_admit(
                         strata::core::available_host_bytes(), peak, floor);
                     if (stream) {
-                        if (split_stop && split_stop->load()) return true;
+                        if (!src.to_disk && split_stop && split_stop->load()) return true;
                         std::lock_guard<std::mutex> lk(spill_cost_mu);
                         if (!spill_cost.worth((int64_t) src.ids.size(), estimate)) return true;
                         std::fprintf(stderr, "strata tier: stream_capture tokens=%zu stages=%zu full=%zu peak=%llu\n",
@@ -19521,9 +19525,10 @@ int main(int argc, char** argv) {
 #endif
                 if (stream) {
                     const char* reason = "streamed split";
-                    if (spill_ready(image, reason, estimate) &&
-                        !spill_write(image, reason, /*foreground=*/true, &sources))
-                        return strata::core::ConversationStateProvider::sources_ok(sources, err);
+                    if (!spill_ready(image, reason, estimate)) return true;
+                    const uint64_t serial = spill_write(image, reason, /*foreground=*/true, &sources, &spill_direct_kind);
+                    if (!serial) return strata::core::ConversationStateProvider::sources_ok(sources, err);
+                    if (src.to_disk) spill_guard.written(spill_key(image), serial);
                     return true;
                 }
                 if (direct_to_disk) {
@@ -19666,6 +19671,9 @@ int main(int argc, char** argv) {
                                (n_st > 0 && !mtp_first) || !use_mtp ? nullptr : &mtp.kv_state(),
                                use_mtp && !mtp_first && n_st > 0 ? &mtp.kv_state() : nullptr, false,
                                std::string(" (the live conversation, ") + why + ")", true};
+#if defined(STRATA_HAVE_DFLASH2)
+                if (use_df2) src.history = &df2;
+#endif
                 for (auto& st : stages) src.stage_sessions.push_back(&st->ss);
                 spill_direct_kind = strata::core::SessionError::none;
                 try { (void) park_source(src, 0); }
@@ -21778,7 +21786,7 @@ int main(int argc, char** argv) {
 #endif
             // --conversation-spill-idle-s: no request for that long - write the live conversation, then the parked ones the SSD
             // tier lacks, one at a time, waiting that long again between them (a request that comes meanwhile waits for at most one write)
-            while (spill_persist_one && o.conversation_spill_idle_s > 0 &&
+            while (spill_persist_one && !split_spill && o.conversation_spill_idle_s > 0 &&
                    !in_cv.wait_for(lk, std::chrono::seconds(o.conversation_spill_idle_s), ready)) {
                 lk.unlock();
                 const bool more = (spill_live && spill_live("idle", std::nullopt)) || spill_persist_one("idle");
@@ -36889,6 +36897,8 @@ int main(int argc, char** argv) {
             const auto ts = Clock::now();
             const auto deadline = ts + std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(kStopWriteS));
             spill_guard.next_period();
+            if (split_spill)
+                split_write_until.store(std::chrono::duration_cast<std::chrono::nanoseconds>(deadline.time_since_epoch()).count(), std::memory_order_release);
             const bool idle_ok = !spill_writer || spill_writer->wait_idle_until(deadline);
             if (idle_ok && spill_live && Clock::now() < deadline) (void) spill_live("stop", deadline);
             size_t n = 0;
