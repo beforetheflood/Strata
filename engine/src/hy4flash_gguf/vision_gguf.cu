@@ -284,7 +284,7 @@ bool probe_vision(const std::string& path, std::string& error) {
 }
 
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& path,
-                                              const std::vector<int32_t>& ids, std::string& error) {
+                                              const std::vector<int32_t>& ids, std::string& error, bool identify) {
     try {
         auto images = pictures(path, ids);
         int total = 0, n = static_cast<int>(ids.size());
@@ -303,6 +303,8 @@ std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const st
         };
         for (const auto& p : images) {
             text_until(p.start);
+            if (identify)
+                result->marks.push_back({p.start, p.start + p.rows(), picture_hash(p.width, p.height, p.rgb)});
             encoder.image(p.rgb, p.width, p.height, result->rows.ptr + size_t(row) * output);
             int cols = p.width / 32 + 1;
             for (int j = 0; j < p.rows(); ++j, ++i, ++row) {

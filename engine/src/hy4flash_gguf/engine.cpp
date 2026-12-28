@@ -1724,10 +1724,16 @@ int run_impl(int argc, char** argv) {
             return result.ec == std::errc{} && result.ptr == end && out >= 0;
         };
         if (!cache_option("--conversation-cache-mib", ss.conversation_cache_mib) ||
-            !cache_option("--conversation-cache-slots", ss.conversation_cache_slots)) {
+            !cache_option("--conversation-cache-slots", ss.conversation_cache_slots) ||
+            !cache_option("--conversation-spill-mib", ss.spill_mib) ||
+            !cache_option("--conversation-cache-min-tokens", ss.spill_min_tokens) ||
+            !cache_option("--session-min-free-mib", ss.spill_disk_floor) ||
+            !cache_option("--conversation-cache-min-free-mib", ss.spill_ram_floor)) {
             std::fprintf(stderr, "hy4-flash conversation cache budgets require nonnegative integers\n");
             return 2;
         }
+        if (const char* dir = flag_value(argc, argv, "--conversation-spill-dir")) ss.spill_dir = dir;
+        ss.spill_persist = has_flag(argc, argv, "--conversation-spill-persist");
         if (const char* shard = flag_value(argc, argv, "--vision-shard")) {
 #ifdef STRATA_HY4_FLASH_VISION
             ss.vision_shard = shard;

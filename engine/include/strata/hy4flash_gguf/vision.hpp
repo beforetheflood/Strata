@@ -15,15 +15,22 @@ struct ImageRope {
     int delta = 0;
 };
 
+struct PictureMark {
+    int start, end;
+    uint64_t hash;
+};
+uint64_t picture_hash(int width, int height, const std::vector<unsigned char>& rgb);
+
 struct VisionPrompt {
     virtual ~VisionPrompt() = default;
     ImageRope rope;
     std::vector<uint8_t> image_mask;
+    std::vector<PictureMark> marks;
     virtual void embed(float* state, int base, int count, void* stream) = 0;
 };
 
 bool probe_vision(const std::string& shard, std::string& error);
 std::unique_ptr<VisionPrompt> encode_pictures(const std::string& shard, const std::string& file,
-    const std::vector<int32_t>& ids, std::string& error);
+    const std::vector<int32_t>& ids, std::string& error, bool identify = false);
 
 }  // namespace strata::hy4_flash

@@ -40,6 +40,9 @@ struct ServeState {
     DflyWindow dfly_window = DflyWindow::fixed;   ///< `--draft-window`: how much of the window a round uses
     int conversation_cache_mib = 0;
     int conversation_cache_slots = 4;
+    std::string spill_dir;
+    int spill_mib = 0, spill_min_tokens = 0, spill_disk_floor = 4096, spill_ram_floor = 2560;
+    bool spill_persist = false;
 };
 
 /// Read requests until QUIT or end of input. Returns the process's exit code.

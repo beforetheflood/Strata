@@ -61,6 +61,11 @@ public:
 
     bool eof() const { return eof_.load(); }
 
+    bool cancel_pending() {
+        std::lock_guard<std::mutex> lk(m_);
+        return !q_.empty() && (q_.front() == "STOP" || q_.front() == "QUIT");
+    }
+
 private:
     void read() {
         std::string line;
@@ -190,11 +195,13 @@ int serve_loop(const ServeState& s) {
     std::string line;
     // Reuse only the cache prefix that matches the next request.
     std::vector<std::int32_t> cached;
+    std::vector<PictureMark> live_pictures;
     // Disable prefix reuse when measuring full prefill.
     const bool no_reuse = [] {
         const char* v = std::getenv("STRATA_HY4_FLASH_NO_REUSE");
         return v != nullptr && *v == '1';
     }();
+    if (!no_reuse) conversations.enable_disk(s, hidden.p, [in] { return in->cancel_pending(); });
     while (in->next(line)) {
         if (line.empty()) continue;
         if (line == "QUIT") return 0;
@@ -239,7 +246,8 @@ int serve_loop(const ServeState& s) {
 #ifdef STRATA_HY4_FLASH_VISION
             const auto last = line.rfind(' ');
             const auto before = line.rfind(' ', last - 1);
-            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err);
+            picture = encode_pictures(s.vision_shard, line.substr(before + 1, last - before - 1), ids, err,
+                                      conversations.disk_enabled());
             if (!picture) {
                 std::printf("ERR image: %s\n", err.c_str());
                 std::fflush(stdout);
@@ -247,8 +255,10 @@ int serve_loop(const ServeState& s) {
             }
 #endif
             // Token IDs alone cannot distinguish two pictures of the same size.
-            reuse_prompt = false;
-            keep_turn = false;
+            if (!conversations.disk_enabled() || !picture) {
+                reuse_prompt = false;
+                keep_turn = false;
+            }
         }
         // The drafter only has sequential text positions. Use target-only decode for
         // pictures, including subsequent generated tokens with the image position offset.
@@ -260,13 +270,16 @@ int serve_loop(const ServeState& s) {
         const auto& stop_tokens = ignore_eos ? no_stops : s.stop_tokens;
         if (!no_reuse && reuse_prompt) {
             try {
-                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn);
+                const std::vector<PictureMark> empty;
+                reuse = conversations.resume(s, hidden.p, cached, ids, keep_turn,
+                                             live_pictures, picture ? picture->marks : empty);
             } catch (const std::exception& e) {
                 // A CUDA copy may have replaced part of the active image.
                 std::fprintf(stderr, "hy4-flash conversation transfer failed: %s\n", e.what());
                 return 2;
             }
         }
+        live_pictures.clear();
         s.cache->len = (int) reuse;
         if (reuse > 0) {
             std::printf("RESUME %zu\n", reuse);
@@ -593,6 +606,10 @@ int serve_loop(const ServeState& s) {
         } else if (keep_turn) {
             history.resize(std::min(history.size(), size_t(s.cache->len)));
             cached = std::move(history);
+            if (picture) {
+                if (picture->marks.empty() || size_t(picture->marks.back().end) > cached.size()) cached.clear();
+                else live_pictures = std::move(picture->marks);
+            }
         } else {
             cached.clear();
         }

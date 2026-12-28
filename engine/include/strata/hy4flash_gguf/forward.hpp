@@ -170,6 +170,8 @@ int prefill_chunk_max();
 // Borrow a device weight already owned by the target residency (embedding/head).
 const void* forward_weight(DenseResidency& dense, const std::string& name, int& type);
 struct IndexerCache* forward_indexer(DenseResidency& dense);
+// A disk hit can precede the process's first prefill.
+bool prepare_restore_indexer(DenseResidency&, const Geometry&, int stride, std::string& err);
 void forward_commit_device(DenseResidency& dense,const struct RoundVerdict* verdict,void* stream);
 void forward_commit_mirror(DenseResidency& dense,KvCache& cache,const struct RoundVerdict& verdict);
 // Experimental bounded GPU loop. False without error means not warmed/supported;

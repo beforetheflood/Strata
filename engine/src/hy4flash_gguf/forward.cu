@@ -3270,6 +3270,28 @@ static void open_expert_tier(ExpertSlices& slices, Gguf& gg, const Geometry& g, 
     if (opt.on_expert_tier && slices.tier.p) opt.on_expert_tier(slices.n_slots, slices.tier_bytes());
 }
 
+static bool ensure_indexer(DenseResidency::Work& wk, const Geometry& g, int stride, std::string& err) {
+    static const bool idx_on = [] {
+        const char* v = std::getenv("STRATA_HY4_FLASH_INDEXER");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (idx_on && g.idx_key_dim > 0 && g.idx_kpool > 0 && !wk.idx) {
+        const int n_blocks = int(g.layers.size()) - g.n_mtp_blocks;
+        std::vector<int32_t> has((std::size_t) n_blocks, 0);
+        for (int bi = 0; bi < n_blocks; ++bi)
+            has[(std::size_t) bi] = g.layers[(std::size_t) bi].attention == Attention::Sliding ? 0 : 1;
+        auto c = std::make_unique<IndexerCache>();
+        if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, stride, err)) return false;
+        wk.idx = std::move(c);
+    }
+    return true;
+}
+
+bool prepare_restore_indexer(DenseResidency& dense, const Geometry& g, int stride, std::string& err) {
+    if (!dense.work) dense.work = new DenseResidency::Work();
+    return ensure_indexer(*dense.work, g, stride, err);
+}
+
 bool prepare_experts(const std::string& path, const Geometry& g, const ForwardOptions& opt,
                               std::string& err) try {
     if (!opt.dense || opt.dense->file || opt.dense->work) {
@@ -4316,18 +4338,7 @@ static bool forward_prefill_impl(const std::string& gguf_path, const Geometry& g
     ExpertSlices& slices = wk.slices;   // kept across passes: its pinned ring is expensive to allocate
 
     // Keep indexer pools alongside the KV cache for the same conversation.
-    static const bool idx_on = [] {
-        const char* v = std::getenv("STRATA_HY4_FLASH_INDEXER");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    if (idx_on && opt.cache != nullptr && g.idx_key_dim > 0 && g.idx_kpool > 0 && wk.idx == nullptr) {
-        std::vector<int32_t> has((std::size_t) n_blocks, 0);
-        for (int bi = 0; bi < n_blocks; ++bi)
-            has[(std::size_t) bi] = g.layers[(std::size_t) bi].attention == Attention::Sliding ? 0 : 1;
-        auto c = std::make_unique<IndexerCache>();
-        if (!indexer_cache_init(*c, has, g.idx_key_dim, g.idx_kpool, (int) kv_stride, err)) return false;
-        wk.idx = std::move(c);
-    }
+    if (opt.cache && !ensure_indexer(wk, g, kv_stride, err)) return false;
     // ---- THE OPT-IN SPECULATIVE-VERIFY CONTRACT (`ForwardOptions::dfly`, `exact_columns`). Everything is
     // refused here, before the pass writes anything, with a message that names the unmet condition.
     if (opt.dfly != nullptr) opt.dfly->valid = false;
