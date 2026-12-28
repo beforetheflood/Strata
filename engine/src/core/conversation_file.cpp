@@ -433,6 +433,11 @@ public:
     }
     bool is_open() const { return fd_ >= 0; }
     bool direct() const { return direct_; }
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+    void hint_page(size_t bytes) const {
+        (void)::posix_fadvise(fd_, 0, off_t(bytes), POSIX_FADV_WILLNEED);
+    }
+#endif
 #ifdef __linux__
     // Restore may have just populated this page. Bypass the cache only for
     // cold or partially resident donors; the hint never replaces the read.
@@ -791,6 +796,20 @@ public:
         if (!pages_) return base_.read_at(at, dst, n);
         auto it = std::lower_bound(pages_->begin(), pages_->end(), at,
             [](const SnapshotPage& p, uint64_t x) { return p.offset + p.bytes <= x; });
+#if defined(__linux__) && defined(POSIX_FADV_WILLNEED)
+        // Unaligned pages can fall back to buffered I/O. Each has its own
+        // file, so kernel read-ahead stops at every page boundary. Hint only
+        // within this window; the actual reads and checks below still decide.
+        for (auto p = it; p != pages_->end() && p->offset < at + n; ++p) {
+            if (p->offset < at) continue;
+            const size_t pos = size_t(p->offset - at);
+            if (uintptr_t(dst + pos) % kAlign == 0) continue;
+            RawFile hint;
+            uint64_t size = 0;
+            if (hint.open_session(dir_ + p->name(), size) && size == p->bytes)
+                hint.hint_page(size_t(std::min<uint64_t>(size, n - pos)));
+        }
+#endif
         while (n) {
             size_t step = n;
             if (it == pages_->end() || at < it->offset) {
